@@ -81,6 +81,29 @@ class _BytesIO:
         return chunk
 
 
+class _CountedSendMixin:
+    """Counts bytes handed to the socket so upload progress can be reported."""
+
+    _on_upload = None
+
+    def send(self, data):
+        callback = self._on_upload
+        if callback is not None:
+            try:
+                callback(len(data))
+            except Exception:
+                pass
+        return super().send(data)
+
+
+class _CountedHTTPConnection(_CountedSendMixin, http.client.HTTPConnection):
+    pass
+
+
+class _CountedHTTPSConnection(_CountedSendMixin, http.client.HTTPSConnection):
+    pass
+
+
 def _connect(parsed, timeout):
     if parsed.scheme == "https":
         context = ssl.create_default_context()
@@ -100,7 +123,10 @@ class StreamedRequest:
     Aborting the signal closes the socket, which interrupts the blocking read.
     """
 
-    def __init__(self, url: str, headers: dict, body, signal=None, timeout_ms: Optional[int] = None):
+    def __init__(
+        self, url: str, headers: dict, body, signal=None, timeout_ms: Optional[int] = None,
+        on_upload=None, on_receive=None,
+    ):
         self._url = url
         self._headers = dict(headers)
         self._body = body if isinstance(body, (bytes, str)) else json.dumps(body)
@@ -108,6 +134,8 @@ class StreamedRequest:
             self._body = self._body.encode("utf-8")
         self._signal = signal
         self._timeout_ms = timeout_ms
+        self._on_upload = on_upload
+        self._on_receive = on_receive
         self._conn = None
         self._response = None
 
@@ -128,14 +156,15 @@ class StreamedRequest:
 
         if parsed.scheme == "https":
             context = ssl.create_default_context()
-            self._conn = http.client.HTTPSConnection(
+            self._conn = _CountedHTTPSConnection(
                 parsed.hostname, parsed.port, timeout=(self._timeout_ms / 1000) if self._timeout_ms else None,
                 context=context,
             )
         else:
-            self._conn = http.client.HTTPConnection(
+            self._conn = _CountedHTTPConnection(
                 parsed.hostname, parsed.port, timeout=(self._timeout_ms / 1000) if self._timeout_ms else None
             )
+        self._conn._on_upload = self._on_upload
         if self._signal is not None:
             self._signal.addEventListener(self._close_socket)
         self._conn.request("POST", path, body=self._body, headers=headers)
@@ -175,6 +204,8 @@ class StreamedRequest:
                     if self._signal is not None and self._signal.aborted:
                         raise AbortError("Request was aborted")
                     raise
+                if self._on_receive is not None and chunk:
+                    self._on_receive(len(chunk))
                 if not chunk:
                     break
                 for event in self._decoder.push(chunk):

@@ -13,6 +13,7 @@ from typing import Callable, Optional
 
 from ..ai.event_stream import AbortSignal
 from ..ai.transcript import get_current_system_message
+from ..ai.progress import StreamProgress
 from ..ai.types import ImageContent, TextContent, now_ms
 from ..agent_core.agent import Agent
 from ..agent_core.agent_loop import AgentTool
@@ -94,6 +95,9 @@ class AgentSession:
         self._custom_system_prompt = custom_system_prompt
         agent.subscribe(self._handle_agent_event)
         self._install_next_turn_refresh()
+        # Live request progress, read by the TUI working indicator.
+        self.progress = StreamProgress()
+        self.agent.stream_options["onProgress"] = self.progress
 
     # -- tool registry
 
@@ -261,11 +265,35 @@ class AgentSession:
     def set_model(self, model, thinking_level: Optional[str] = None):
         self.agent.model = model
         if thinking_level is not None:
-            self.agent.thinking_level = thinking_level
+            self.set_thinking_level(thinking_level)
         self._rebuild_system_prompt(self.get_active_tool_names())
 
     def get_thinking_level(self) -> str:
         return self.agent.thinking_level
+
+    def get_available_thinking_levels(self) -> list:
+        """Port of AgentSession.getAvailableThinkingLevels: the model's thinkingLevelMap
+        decides which levels exist (null entries unsupported; xhigh/max must be explicit)."""
+        from ..ai.models import EXTENDED_THINKING_LEVELS, get_supported_thinking_levels
+
+        model = self.agent.model
+        if model is None:
+            return list(EXTENDED_THINKING_LEVELS)
+        return get_supported_thinking_levels(model)
+
+    def set_thinking_level(self, level: str, persist: bool = False) -> str:
+        """Port of AgentSession.setThinkingLevel: clamp to model capabilities and record
+        the change in the session only when the effective level differs."""
+        from ..ai.models import clamp_thinking_level
+
+        model = self.agent.model
+        if model is not None:
+            level = clamp_thinking_level(model, level)
+        previous = self.agent.thinking_level
+        self.agent.thinking_level = level
+        if level != previous:
+            self.session_manager.append_thinking_level_change(level)
+        return level
 
     # -- runs
 
@@ -363,7 +391,7 @@ class AgentSession:
         if model is None:
             raise ValueError("No model available for compaction")
         summary_parts = []
-        for event in self.model_runtime.stream_simple(model, context, {}):
+        for event in self.model_runtime.stream_simple(model, context, {"onProgress": self.progress}):
             etype = event.get("type")
             if etype == "message_end":
                 summary_parts = [plain_text(event.get("message"))]
@@ -424,6 +452,11 @@ def create_agent_session(
         model = model_runtime.get_model(context["model"]["provider"], context["model"]["modelId"])
     if thinking_level is None:
         thinking_level = context["thinkingLevel"] if has_thinking_entry else DEFAULT_THINKING_LEVEL
+    # Clamp to model capabilities, like createAgentSession in sdk.ts: a level the model's
+    # thinkingLevelMap doesn't support becomes the nearest supported one ("off" without a model).
+    from ..ai.models import clamp_thinking_level
+
+    thinking_level = clamp_thinking_level(model, thinking_level) if model else "off"
 
     agent = Agent(
         stream_fn=lambda model_arg, context_arg, options: model_runtime.stream_simple(model_arg, context_arg, options),

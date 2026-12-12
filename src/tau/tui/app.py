@@ -200,6 +200,24 @@ def _kitty_transmit(image_id: int, b64: str) -> str:
 # Loader animation frames (port of tau-tui components/loader.ts DEFAULT_FRAMES).
 SPINNER_FRAMES = ["⠋", "⠙", "", "⠸", "⠼", "", "⠦", "⠧", "⠇", "⠏"]
 
+_THINKING_DESCRIPTIONS = {
+    "off": "No reasoning",
+    "minimal": "Very brief reasoning (~1k tokens)",
+    "low": "Light reasoning (~2k tokens)",
+    "medium": "Moderate reasoning (~8k tokens)",
+    "high": "Deep reasoning (~16k tokens)",
+    "xhigh": "Extra-high reasoning (~32k tokens)",
+    "max": "Maximum reasoning",
+}
+
+
+def format_bytes(count) -> str:
+    value = float(count)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+
 
 def tau_logo_lines() -> Tuple[str, str]:
     """Port of tau-logo.ts: four half-block cells in fixed brand colors.
@@ -1666,6 +1684,10 @@ class InteractiveApp:
         self._lock = threading.Lock()
         self._worker: Optional[threading.Thread] = None
         self._running_flag = False
+        # Ordered set of running tool names (dict = insertion-ordered set) for the status line.
+        self._active_tools: dict = {}
+        self._last_transcript_refresh = 0.0
+        self._transcript_stale = False
 
         self._git_branch: Optional[str] = None
         self._git_branch_checked = False
@@ -1696,20 +1718,38 @@ class InteractiveApp:
         etype = event.get("type")
         if etype == "message_update":
             self.streaming_message = event.get("message")
-            self._refresh_transcript()
+            # Full transcript re-renders are expensive; coalesce bursts of streaming
+            # deltas and let the render loop (which redraws while running) pick up
+            # the latest state instead of blocking the worker thread on every chunk.
+            now = time.monotonic()
+            if now - self._last_transcript_refresh < 0.05:
+                self._transcript_stale = True
+            else:
+                self._refresh_transcript()
         elif etype == "message_end":
             message = event.get("message")
             role = message.get("role") if isinstance(message, dict) else getattr(message, "role", None)
             if role == "assistant":
                 self.streaming_message = None
             self._refresh_transcript()
+        elif etype == "tool_execution_start":
+            name = event.get("toolName")
+            if name:
+                self._active_tools[name] = True
+        elif etype == "tool_execution_end":
+            name = event.get("toolName")
+            if name in self._active_tools:
+                del self._active_tools[name]
         elif etype in ("agent_end", "turn_end"):
             self.streaming_message = None
             self._refresh_transcript()
             if etype == "agent_end":
                 self._drain_queue()
                 self._maybe_auto_compact()
+                self._active_tools.clear()
     def _refresh_transcript(self):
+        self._last_transcript_refresh = time.monotonic()
+        self._transcript_stale = False
         messages = list(self.session.messages)
         with self._lock:
             streaming = self.streaming_message
@@ -1956,9 +1996,11 @@ class InteractiveApp:
                 stats_line = t.style(stats_left, fg="dim") + t.style(padding + truncated_right, fg="dim")
             else:
                 stats_line = t.style(stats_left, fg="dim")
-        if self.status_text:
-            stats_line += t.style(" " + self.status_text, fg="warning")
         lines.append(stats_line)
+        if self.status_text:
+            # Status gets its own footer line; appended to the full-width stats line
+            # it would wrap off-screen.
+            lines.append(t.style(" " + _truncate_to_width(self.status_text, width - 1), fg="warning"))
         return lines
     # -- render
 
@@ -1974,6 +2016,8 @@ class InteractiveApp:
         self._view_start = None if start >= total - height else start
 
     def _render(self):
+        if self._transcript_stale:
+            self._refresh_transcript()
         self.terminal._update_size()
         rows, cols = self.terminal.rows, self.terminal.cols
         footer = self._footer_lines(cols)
@@ -2061,9 +2105,11 @@ class InteractiveApp:
         border_token = self._thinking_border_token()
         border = t.style("─" * width, fg=border_token)
         if (self._running_flag or self._compacting) and width > 10:
+            label = self._working_status_text()
             frame = SPINNER_FRAMES[int(time.time() / 0.08) % len(SPINNER_FRAMES)]
-            status = t.style(f"{frame} Working", fg=border_token)
-            top = t.style("── ", fg=border_token) + status + t.style(" " + "─" * (width - 10), fg=border_token)
+            text = f"{frame} {label}"
+            pad = max(0, width - _visible_width(text) - 4)
+            top = t.style("── ", fg=border_token) + t.style(text, fg=border_token) + t.style(" " + "─" * pad, fg=border_token)
         else:
             top = border
         lines = []
@@ -2082,6 +2128,34 @@ class InteractiveApp:
                 line = _cursor_styled(line, ed.col)
             lines.append(line)
         return [top, *lines, border]
+    def _working_status_text(self) -> str:
+        # What the spinner is waiting for right now: a tool run, the request upload,
+        # or the response stream. Falls back to a generic label between phases.
+        if self._compacting:
+            return "compacting"
+        if self._active_tools:
+            names = list(self._active_tools)
+            if len(names) == 1:
+                return names[0]
+            return f"{names[0]} +{len(names) - 1}"
+        progress = getattr(self.session, "progress", None)
+        snap = progress.snapshot() if progress is not None else {}
+        phase = snap.get("phase")
+        if phase == "requesting":
+            return "connecting"
+        if phase == "sending":
+            sent = snap.get("bytesSent", 0)
+            if sent:
+                rate = snap.get("uploadRate", 0.0)
+                return f"↑ {format_bytes(sent)} @ {format_bytes(int(rate))}/s"
+            return "uploading"
+        if phase == "receiving":
+            tokens = snap.get("tokens", 0)
+            if tokens:
+                rate = snap.get("tokenRate", 0.0)
+                return f"↓ {format_tokens(tokens)} tok @ {rate:.0f} tok/s"
+            return "waiting for first token"
+        return "working"
     # -- input handling
 
     def _paste_clipboard(self):
@@ -2789,9 +2863,9 @@ class InteractiveApp:
 
     def _open_overlay(self, kind: str):
         if kind == "thinking":
-            levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+            levels = self.session.get_available_thinking_levels()
             current = self.session.get_thinking_level()
-            items = [(level, level, level == current) for level in levels]
+            items = [(f"{level}  ·  {_THINKING_DESCRIPTIONS.get(level, '')}", level, level == current) for level in levels]
         elif kind == "trust":
             from ..coding_agent.trust_manager import get_entry
 
@@ -2825,6 +2899,7 @@ class InteractiveApp:
             selected = 0
         else:
             items = []
+            current = self.session.agent.model
             for model in self.session.model_runtime.get_available_snapshot():
                 label = f"{model.provider}/{model.id}"
                 if getattr(model, "reasoning", False):
@@ -2871,6 +2946,7 @@ class InteractiveApp:
                 self._resume_session(selected_value)
             elif kind == "tree":
                 self._tree_jump(selected_value)
+            else:
                 self._apply_overlay(kind, selected_value)
         elif key == "escape":
             self.overlay = None
@@ -2930,9 +3006,8 @@ class InteractiveApp:
 
     def _apply_overlay(self, kind: str, value):
         if kind == "thinking":
-            self.session.agent.thinking_level = value
-            self.session.session_manager.append_thinking_level_change(value)
-            self.status_text = f"thinking: {value}"
+            effective = self.session.set_thinking_level(value)
+            self.status_text = f"Thinking level: {effective}"
         elif kind == "settings":
             self._settings_action(value[0])
             self._open_overlay("settings")
@@ -2949,6 +3024,9 @@ class InteractiveApp:
         elif kind == "model":
             self.session.agent.model = value
             self.session.session_manager.append_model_change(value.provider, value.id)
+            # Clamp the recorded level to what the new model supports (setThinkingLevel
+            # records a session entry only when the effective level changes).
+            self.session.set_thinking_level(self.session.get_thinking_level())
             self.status_text = f"model: {value.provider}/{value.id}"
 
     def _settings_action(self, action: str):
@@ -2969,13 +3047,15 @@ class InteractiveApp:
         self._mark_dirty()
 
     def _cycle_thinking(self):
-        levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        levels = self.session.get_available_thinking_levels()
+        if len(levels) <= 1:
+            self.status_text = "this model does not support thinking levels"
+            return
         current = self.session.get_thinking_level()
-        index = levels.index(current) if current in levels else levels.index("medium")
+        index = levels.index(current) if current in levels else 0
         nxt = levels[(index + 1) % len(levels)]
-        self.session.agent.thinking_level = nxt
-        self.session.session_manager.append_thinking_level_change(nxt)
-        self.status_text = f"thinking: {nxt}"
+        effective = self.session.set_thinking_level(nxt)
+        self.status_text = f"Thinking level: {effective}"
 
     def _render_overlay(self, width: int) -> List[str]:
         overlay = self.overlay
@@ -3044,13 +3124,17 @@ class InteractiveApp:
             self.transcript = []
             self._view_start = None
         elif cmd == "/thinking":
-            if arg and arg in ("off", "minimal", "low", "medium", "high", "xhigh", "max"):
-                self.session.agent.thinking_level = arg
-                self.status_text = f"thinking: {arg}"
-            elif not arg:
-                self._open_overlay("thinking")
+            available = self.session.get_available_thinking_levels()
+            if arg:
+                wanted = arg.strip().lower()
+                match = next((level for level in available if level.lower() == wanted), None)
+                if match:
+                    effective = self.session.set_thinking_level(match)
+                    self.status_text = f"Thinking level: {effective}"
+                else:
+                    self.status_text = f'Unknown thinking level "{arg}". Available levels: {", ".join(available)}.'
             else:
-                self.status_text = "usage: /thinking <off|minimal|low|medium|high|xhigh|max>"
+                self._open_overlay("thinking")
         elif cmd == "/settings":
             self._open_overlay("settings")
         elif cmd == "/trust":
@@ -3168,7 +3252,8 @@ class InteractiveApp:
     def _loop(self):
         first = True
         while not self.should_exit:
-            if first or self._dirty.is_set():
+            active = self._running_flag or self._compacting
+            if first or self._dirty.is_set() or active:
                 self._dirty.clear()
                 try:
                     self._render()
@@ -3179,7 +3264,9 @@ class InteractiveApp:
             first = False
             # The wake pipe interrupts the wait as soon as an event marks dirty,
             # so streaming updates render per event instead of per poll window.
-            readable, _, _ = select.select([sys.stdin, self._wake_r], [], [], 0.5)
+            # While the agent runs, redraw on the spinner cadence so the Loader keeps
+            # animating even when no session events arrive (e.g. during a request upload).
+            readable, _, _ = select.select([sys.stdin, self._wake_r], [], [], 0.08 if active else 0.5)
             if self._wake_r in readable:
                 try:
                     os.read(self._wake_r, 4096)

@@ -620,9 +620,17 @@ def stream(model: Model, context: dict, options: Optional[dict] = None) -> Assis
 
             signal = (options or {}).get("signal")
             url = model.base_url.rstrip("/") + "/chat/completions"
+            progress = (options or {}).get("onProgress")
 
             def do_request():
-                request = http_client.StreamedRequest(url, headers, params, signal=signal, timeout_ms=(options or {}).get("timeoutMs") or (options or {}).get("timeout_ms"))
+                if progress is not None:
+                    progress.request_started()
+                request = http_client.StreamedRequest(
+                    url, headers, params, signal=signal,
+                    timeout_ms=(options or {}).get("timeoutMs") or (options or {}).get("timeout_ms"),
+                    on_upload=progress.upload_bytes if progress is not None else None,
+                    on_receive=progress.receive_bytes if progress is not None else None,
+                )
                 request.open()
                 return request
 
@@ -634,6 +642,8 @@ def stream(model: Model, context: dict, options: Optional[dict] = None) -> Assis
                 on_error_response=lambda resp: (options or {}).get("onResponse") and (options or {}).get("onResponse")(resp, model),
             )
             status, resp_headers = streamed.status_and_headers()
+            if progress is not None:
+                progress.headers_received()
             on_response = (options or {}).get("onResponse")
             if on_response:
                 on_response({"status": status, "headers": resp_headers}, model)
@@ -762,6 +772,8 @@ def stream(model: Model, context: dict, options: Optional[dict] = None) -> Assis
                         if isinstance(reasoning_delta, str) and len(reasoning_delta) > 0:
                             block = ensure_thinking_block()
                             block.thinking += reasoning_delta
+                            if progress is not None:
+                                progress.content_delta(len(reasoning_delta))
                             stream_out.push(
                                 {
                                     "type": "thinking_delta",
@@ -775,6 +787,8 @@ def stream(model: Model, context: dict, options: Optional[dict] = None) -> Assis
                     if content is not None and len(content) > 0:
                         block = ensure_text_block()
                         block.text += content
+                        if progress is not None:
+                            progress.content_delta(len(content))
                         stream_out.push(
                             {
                                 "type": "text_delta",
@@ -800,6 +814,8 @@ def stream(model: Model, context: dict, options: Optional[dict] = None) -> Assis
                             if arguments_text:
                                 delta_text = arguments_text
                                 block.arguments = state["arguments"].append(arguments_text)
+                                if progress is not None:
+                                    progress.content_delta(len(arguments_text))
                             stream_out.push(
                                 {
                                     "type": "toolcall_delta",
@@ -852,4 +868,6 @@ def stream_simple(model: Model, context: dict, options: Optional[dict] = None) -
     merged["reasoningEffort"] = reasoning_effort
     if options.get("thinkingBudgets"):
         merged["thinkingBudgets"] = options["thinkingBudgets"]
+    if options.get("onProgress") is not None:
+        merged["onProgress"] = options["onProgress"]
     return stream(model, context, merged)
