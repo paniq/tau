@@ -289,6 +289,8 @@ class AgentSession:
         model = self.agent.model
         if model is not None:
             level = clamp_thinking_level(model, level)
+        if persist:
+            self.settings_manager.set("defaultThinkingLevel", level)
         previous = self.agent.thinking_level
         self.agent.thinking_level = level
         if level != previous:
@@ -451,7 +453,11 @@ def create_agent_session(
     if model is None and context["model"]:
         model = model_runtime.get_model(context["model"]["provider"], context["model"]["modelId"])
     if thinking_level is None:
-        thinking_level = context["thinkingLevel"] if has_thinking_entry else DEFAULT_THINKING_LEVEL
+        if has_thinking_entry:
+            thinking_level = context["thinkingLevel"]
+        else:
+            # Like sdk.ts: the settings defaultThinkingLevel wins over the hard default.
+            thinking_level = settings_manager.get("defaultThinkingLevel") or DEFAULT_THINKING_LEVEL
     # Clamp to model capabilities, like createAgentSession in sdk.ts: a level the model's
     # thinkingLevelMap doesn't support becomes the nearest supported one ("off" without a model).
     from ..ai.models import clamp_thinking_level

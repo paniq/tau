@@ -2887,7 +2887,14 @@ class InteractiveApp:
         if kind == "thinking":
             levels = self.session.get_available_thinking_levels()
             current = self.session.get_thinking_level()
-            items = [(f"{level}  ·  {_THINKING_DESCRIPTIONS.get(level, '')}", level, level == current) for level in levels]
+            default_level = self.session.settings_manager.get("defaultThinkingLevel")
+            items = []
+            for level in levels:
+                marker = "✓ " if level == current else "  "
+                desc = _THINKING_DESCRIPTIONS.get(level, "")
+                if level == default_level:
+                    desc += " · default"
+                items.append((f"{marker}{level}  ·  {desc}", level, level == current))
         elif kind == "trust":
             from ..coding_agent.trust_manager import get_entry
 
@@ -2951,6 +2958,13 @@ class InteractiveApp:
             cycles = ["all", "user", "no-tools", "labeled"]
             self._tree_filter = cycles[(cycles.index(self._tree_filter) + 1) % len(cycles)]
             self._open_overlay("tree")
+            return
+        if overlay["kind"] == "thinking" and key == "ctrl+s" and items:
+            # app.thinking.save: apply the level and persist it as the global default.
+            value = items[overlay["selected"]][1]
+            effective = self.session.set_thinking_level(value, persist=True)
+            self.overlay = None
+            self.status_text = f"Default thinking level: {effective}"
             return
         if not items:
             if key == "escape":
@@ -3094,6 +3108,8 @@ class InteractiveApp:
         out = []
         if overlay["kind"] == "tree":
             out.append(t.style(f" tree ({self._tree_filter}) — f cycles, enter jumps", fg="dim"))
+        if overlay["kind"] == "thinking":
+            out.append(t.style(" enter selects · ctrl+s sets as default · esc closes", fg="dim"))
         start = max(0, min(overlay["selected"] - 4, len(items) - 9))
         for i in range(start, min(start + 9, len(items))):
             label = items[i][0]
