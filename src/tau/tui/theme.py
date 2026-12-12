@@ -8,11 +8,21 @@ from __future__ import annotations
 
 import json
 import os
+import json
+import os
+import re
 from typing import Dict, Optional, Tuple
 
 from .okhsl import parse_color
 
 RGB = Tuple[int, int, int]
+
+_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07|\x1b[@-Z\\-_]")
+
+
+def visible_width(text: str) -> int:
+    """Length of `text` in terminal columns, ignoring escape sequences."""
+    return len(_ESCAPE_RE.sub("", text))
 
 
 class Theme:

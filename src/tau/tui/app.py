@@ -28,20 +28,15 @@ import tty
 import time
 from typing import List, Optional, Tuple
 
-from .theme import Theme, load_theme
+from .theme import Theme, load_theme, visible_width
+from .tree import TreeSelector
 
 # ANSI helpers -----------------------------------------------------------------
 
 CSI = "\x1b["
 
 
-def _visible_width(text: str) -> int:
-    # Strip ANSI escape sequences, then measure.
-    import re
-
-    plain = re.sub(r"\x1b\[[0-9;]*m", "", text)
-    plain = re.sub(r"\x1b\][^\x07]*\x07", "", plain)
-    return len(plain)
+_visible_width = visible_width
 
 
 _ESCAPE_RE = None
@@ -210,15 +205,6 @@ def _message_content_text(message: dict) -> str:
         for block in content
         if (block.get("type") if isinstance(block, dict) else getattr(block, "type", None)) == "text"
     )
-
-
-# Theme token per session-tree row label, matching tree-selector.ts getEntryDisplayText.
-_TREE_ROLE_TOKENS = {
-    "user": "accent",
-    "assistant": "success",
-    "toolResult": "muted",
-    "bashExecution": "dim",
-}
 
 # Loader animation frames (port of tau-tui components/loader.ts DEFAULT_FRAMES).
 SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
@@ -1745,7 +1731,7 @@ class InteractiveApp:
         self._overlay_filter = ""
         self._compacting = False
         self._mouse_sel: Optional[dict] = None
-        self._tree_filter = "all"
+        self._tree_filter = "default"
         self._slash_kind: Optional[str] = None
         self._slash_selected = 0
         self._lock = threading.Lock()
@@ -2096,7 +2082,9 @@ class InteractiveApp:
         pending_lines = self._pending_lines(cols)
         menu_lines = self._render_slash_menu(cols)
         overlay_lines = self._render_overlay(cols)
-        editor_lines = self._render_editor(cols)
+        # The tree selector takes the screen over (the reference swaps the editor out for
+        # it), so the editor box is not drawn while it is open.
+        editor_lines = [] if overlay_lines and self.overlay["kind"] == "tree" else self._render_editor(cols)
         footer_height = len(footer)
         editor_height = len(editor_lines) + len(menu_lines) + len(overlay_lines) + len(pending_lines)
         transcript_height = max(1, rows - editor_height - footer_height)
@@ -2755,61 +2743,51 @@ class InteractiveApp:
 
     # -- session tree navigation
 
-    def _tree_items(self) -> List[Tuple[str, str, bool, List[Tuple[str, Optional[str]]]]]:
-        from ..coding_agent.session_manager import build_session_projection
-
+    def _open_tree_overlay(self):
         sm = self.session.session_manager
-        projection = build_session_projection(sm.get_entries(), sm.get_leaf_id(), sm.by_id)
-        out = []
-        filt = self._tree_filter
-        for idx, pe in enumerate(projection["entries"]):
-            entry = pe["sourceEntry"]
-            etype = entry.get("type")
-            # Each row is a list of (text, theme token) spans; token None keeps the default text color.
-            spans: List[Tuple[str, Optional[str]]] = [(f"{idx:>3} ", None)]
-            if etype == "message":
-                message = entry.get("message") or {}
-                role = message.get("role")
-                if filt == "user" and role not in ("user", "toolResult"):
-                    continue
-                content = message.get("content") or []
-                has_tools = any(
-                    (b.get("type") if isinstance(b, dict) else getattr(b, "type", None)) == "toolCall"
-                    for b in content
-                )
-                if filt == "no-tools" and role == "assistant" and has_tools:
-                    continue
-                texts = [
-                    (b.get("text", "") if isinstance(b, dict) else getattr(b, "text", ""))
-                    for b in content
-                    if (b.get("type") if isinstance(b, dict) else getattr(b, "type", None)) == "text"
-                ]
-                snippet = " ".join(texts).strip().replace("\n", " ")[:60]
-                if role == "system":
-                    spans.append(("[system]", "dim"))
-                else:
-                    spans.append((f"{role}: ", _TREE_ROLE_TOKENS.get(role, "dim")))
-                    spans.append((snippet, None))
-            elif etype == "compaction":
-                if filt == "user":
-                    continue
-                summary = (entry.get("summary") or "")[:60].replace("\n", " ")
-                spans.append((f"compaction: {summary}", "borderAccent"))
-            elif etype == "branch_summary":
-                if filt == "user":
-                    continue
-                summary = (entry.get("summary") or "")[:60].replace("\n", " ")
-                spans.append((f"branch summary: {summary}", "warning"))
-            else:
-                if filt in ("user", "no-tools"):
-                    continue
-                spans.append((etype, "dim"))
-            if filt == "labeled" and not entry.get("label"):
-                continue
-            label = "".join(text for text, _ in spans)
-            out.append((label, entry.get("id"), False, spans))
-        return out
+        roots = sm.get_tree()
+        if not roots:
+            self.status_text = "no entries in session"
+            self._mark_dirty()
+            return
+        selector = TreeSelector(
+            roots,
+            sm.get_leaf_id(),
+            self.terminal.rows,
+            self.theme,
+            self._tree_select,
+            self._close_overlay,
+            self._tree_label_change,
+            initial_filter_mode=self._tree_filter,
+        )
+        selector.on_copy_text = self._tree_copy
+        self.overlay = {"kind": "tree", "items": [], "selected": 0, "selector": selector}
 
+    def _close_overlay(self):
+        overlay = self.overlay
+        if overlay is not None and overlay["kind"] == "tree":
+            # The tree owns its filter mode; remember it for the next time it opens.
+            self._tree_filter = overlay["selector"].tree.filter_mode
+        self.overlay = None
+
+    def _tree_select(self, entry_id: str):
+        self._close_overlay()
+        self._tree_jump(entry_id)
+
+    def _tree_copy(self, text: Optional[str]):
+        if not text:
+            self.status_text = "nothing to copy on this entry"
+            return
+        self._copy_to_clipboard(text)
+        self.status_text = "Copied selected message to clipboard"
+
+    def _tree_label_change(self, entry_id: str, label: Optional[str]):
+        try:
+            self.session.session_manager.append_label_change(entry_id, label)
+        except ValueError as error:
+            self.status_text = str(error)
+            return
+        self.status_text = f"Label: {label}" if label else "Label removed"
     def _tree_jump(self, entry_id: str):
         from ..coding_agent.session_manager import build_session_projection
 
@@ -2826,14 +2804,14 @@ class InteractiveApp:
             new_leaf_id = entry.get("parentId")
             editor_text = _message_content_text({"content": entry.get("content")})
         if new_leaf_id not in sm.by_id:
-            self.overlay = None
+            self._close_overlay()
             self.status_text = "cannot navigate to this entry"
             self._mark_dirty()
             return
         sm.set_leaf(new_leaf_id)
         projection = build_session_projection(sm.get_entries(), sm.get_leaf_id(), sm.by_id)
         self.session.agent.messages = projection["messages"]
-        self.overlay = None
+        self._close_overlay()
         if editor_text and not self.editor.text().strip():
             self.editor.set_text(editor_text)
         self.status_text = "Navigated to selected point"
@@ -3007,8 +2985,8 @@ class InteractiveApp:
                 (f"compaction: {'on' if sm.compaction_enabled() else 'off'}", ("compaction",), False),
             ]
         elif kind == "tree":
-            items = self._tree_items()
-            selected = 0
+            self._open_tree_overlay()
+            return
         elif kind == "sessions":
             query = self._overlay_filter.lower()
             items = []
@@ -3047,10 +3025,8 @@ class InteractiveApp:
                 self._overlay_filter = self._overlay_filter[:-1]
                 self._open_overlay("sessions")
                 return
-        if overlay["kind"] == "tree" and key == "char" and info.get("char") == "f":
-            cycles = ["all", "user", "no-tools", "labeled"]
-            self._tree_filter = cycles[(cycles.index(self._tree_filter) + 1) % len(cycles)]
-            self._open_overlay("tree")
+        if overlay["kind"] == "tree":
+            overlay["selector"].handle_key(key, info)
             return
         if overlay["kind"] == "thinking" and key == "ctrl+s" and items:
             # app.thinking.save: apply the level and persist it as the global default.
@@ -3190,17 +3166,16 @@ class InteractiveApp:
         overlay = self.overlay
         if overlay is None:
             return []
+        if overlay["kind"] == "tree":
+            return overlay["selector"].render(width)
         t = self.theme
         items = overlay["items"]
         if not items:
             empty = {
-                "tree": " no entries in this session yet",
                 "sessions": " no other sessions found",
             }.get(overlay["kind"], " no entries")
             return [t.style(empty, fg="dim"), t.style(" escape closes", fg="dim")]
         out = []
-        if overlay["kind"] == "tree":
-            out.append(t.style(f" tree ({self._tree_filter}) — f cycles, enter jumps", fg="dim"))
         if overlay["kind"] == "thinking":
             out.append(t.style(" enter selects · ctrl+s sets as default · esc closes", fg="dim"))
         start = max(0, min(overlay["selected"] - 4, len(items) - 9))
