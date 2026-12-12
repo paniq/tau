@@ -17,6 +17,8 @@ from .tools.replace_match import reg_replace_match
 from .tools.copy_move import reg_copy, reg_move
 from .tools.grep import reg_grep
 from .write_hook import served_hash_echo_denial
+from .auto_read_all import build_auto_read_all_injection, auto_read_all_budget
+from .constants import AUTO_READ_ALL_CUSTOM_TYPE
 from .tools.insert import reg_insert
 from .tools.undo import reg_undo, clear_undo
 from . import anchor_registry
@@ -98,6 +100,36 @@ def activate(api):
             return {"block": True, "reason": reason}
 
     api.on("tool_call", on_tool_call)
+
+    def on_before_agent_start(event, ctx):
+        config = read_config()
+        mode = config.get("autoReadAll") or "off"
+        if mode == "off":
+            return
+        cwd = ctx.get("cwd") if isinstance(ctx, dict) else getattr(ctx, "cwd", None)
+        # Inject at most once per session.
+        try:
+            session_manager = ctx.get("sessionManager")
+            if session_manager is not None:
+                for entry in session_manager.get_entries():
+                    if entry.get("type") == "custom_message" and entry.get("customType") == AUTO_READ_ALL_CUSTOM_TYPE:
+                        return
+        except Exception:
+            pass
+        ignore = config.get("autoReadAllIgnore") or []
+        require_git = config.get("autoReadAllRequireGit", True)
+        model = ctx.get("model")
+        budget = auto_read_all_budget(model, mode)
+        try:
+            injection = build_auto_read_all_injection(cwd, budget, mode, ignore, require_git)
+        except Exception:
+            return
+        if not injection:
+            return
+        ctx.ui.notify(f"Auto-read all: attached {injection['files']} file(s)", "info")
+        return {"message": {"customType": AUTO_READ_ALL_CUSTOM_TYPE, "content": injection["text"], "display": False}}
+
+    api.on("before_agent_start", on_before_agent_start)
 
     def clear_anchors_handler(args, ctx):
         anchor_registry.clear_registry()
