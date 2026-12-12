@@ -1061,7 +1061,7 @@ class TranscriptRenderer:
 
     def _extension_tool_renderer(self, name: str, kind: str):
         """Return an extension-provided renderCall/renderResult for a tool, if any."""
-        host = getattr(self.session, "extension_host", None)
+        host = getattr(self, "extension_host", None)
         if host is None:
             return None
         renderers = host.get_tool_renderers(name)
@@ -1684,6 +1684,7 @@ class InteractiveApp:
         self.editor = Editor()
         self.parser = KeyParser()
         self.renderer = TranscriptRenderer(self.theme, hide_thinking)
+        self.renderer.extension_host = getattr(self.session, "extension_host", None)
 
         self.transcript: List[str] = []  # rendered transcript lines (ANSI)
         # Absolute transcript line where the viewport starts; None = pinned to the bottom.
