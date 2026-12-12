@@ -1059,9 +1059,25 @@ class TranscriptRenderer:
                             images.append((base, image_id, cols, rows))
         return lines, images
 
+    def _extension_tool_renderer(self, name: str, kind: str):
+        """Return an extension-provided renderCall/renderResult for a tool, if any."""
+        host = getattr(self.session, "extension_host", None)
+        if host is None:
+            return None
+        renderers = host.get_tool_renderers(name)
+        if not renderers:
+            return None
+        return renderers.get(kind)
     def _format_tool_call_line(self, name: str, args: dict) -> str:
         """Port of the per-tool renderCall formats (core/tools/renderers/*)."""
         t = self.theme
+
+        ext = self._extension_tool_renderer(name, "renderCall")
+        if ext is not None:
+            try:
+                return ext(args, self.theme)
+            except Exception:
+                pass
 
         def path_display(raw, empty_fallback: Optional[str] = None):
             if raw is None:
@@ -1155,6 +1171,14 @@ class TranscriptRenderer:
     def _format_tool_result_lines(self, name: str, args: dict, result) -> List[str]:
         """Port of the per-tool renderResult formats (collapsed state)."""
         t = self.theme
+
+        ext = self._extension_tool_renderer(name, "renderResult")
+        if ext is not None:
+            try:
+                _ext_is_error = bool(_get_field(result, "isError"))
+                return ext(result, self.theme, {"expanded": self.expanded, "isError": _ext_is_error})
+            except Exception:
+                pass
         is_error = bool(_get_field(result, "isError"))
         content = _get_field(result, "content") or []
         if isinstance(content, str):
