@@ -86,6 +86,7 @@ class AgentSession:
         self._ctx_model = None
 
         self.skills = list(skills or [])
+        self.mcp = None
         # Seed the transcript from the session.
         self._context_files = load_project_context_files(cwd, self.agent_dir)
         self._append_system_prompt = _load_append_system_prompt(cwd, self.agent_dir, append_system_prompt)
@@ -240,6 +241,8 @@ class AgentSession:
     # -- runs
 
     def prompt(self, text: str, images=None) -> None:
+        if self.mcp is not None:
+            self.mcp.wait_for_startup()
         pending: list = []
         system_patch = self._prepare_prompt_and_tool_loadout()
         if system_patch:
@@ -357,7 +360,8 @@ class AgentSession:
         self.agent.wait_for_idle()
 
     def dispose(self) -> None:
-        pass
+        if self.mcp is not None:
+            self.mcp.close()
 
 
 def create_agent_session(
@@ -374,6 +378,8 @@ def create_agent_session(
     create_tools=None,
     no_skills: bool = False,
     skill_paths: Optional[list] = None,
+    no_mcp: bool = False,
+    mcp_notify=None,
 ) -> AgentSession:
     """Port of createAgentSession: build the session with model, tools, and persistence metadata."""
     cwd = os.path.realpath(cwd)
@@ -458,4 +464,21 @@ def create_agent_session(
         session_manager.append_thinking_level_change(thinking_level)
 
     session.set_active_tools_by_name(tool_names if tool_names is not None else ["read", "bash", "edit", "write"])
+
+    # MCP servers connect in the background; their tools join the active set as they register.
+    if not no_mcp:
+        from .mcp_integration import McpManager
+        from .trust_manager import is_project_trusted
+
+        # Like the node build, direct MCP tools activate on registration even when --tools
+        # restricts the built-ins; only an empty explicit list (--no-tools) keeps them out.
+        allow_tools = tool_names is None or bool(tool_names)
+        session.mcp = McpManager(
+            session,
+            agent_dir=agent_dir,
+            cwd=cwd,
+            project_trusted=is_project_trusted(cwd),
+            allow_tools=allow_tools,
+            notify=mcp_notify,
+        )
     return session

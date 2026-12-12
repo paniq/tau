@@ -1102,6 +1102,17 @@ class TranscriptRenderer:
             if name == "ls" and args.get("limit") is not None:
                 text += t.fg("toolOutput", f" (limit {args['limit']})")
             return text
+        if name.startswith("mcp__"):
+            # MCP tools render with their `server/tool` label (port of createMcpToolRenderers).
+            parts = name.split("__", 2)
+            label = f"{parts[1]}/{parts[2]}" if len(parts) == 3 else name
+            header = title(label)
+            if not args:
+                return header
+            pairs = " ".join(f"{key}={json.dumps(value)}" for key, value in args.items())
+            if len(pairs) > 100:
+                pairs = pairs[:97] + "..."
+            return f"{header} {t.fg('muted', pairs)}"
         # Generic fallback (port of formatToolCallWithArgs, collapsed).
         header = title(name)
         if not args:
@@ -1176,6 +1187,25 @@ class TranscriptRenderer:
                         + " " + t.fg("dim", "ctrl+o") + t.fg("muted", " to expand") + t.fg("muted", ")")
                     )
             return lines
+        if name.startswith("mcp__"):
+            # MCP results: 5-line preview, then the full-output path when truncated (port of
+            # createMcpToolRenderers renderResult).
+            output = text.strip()
+            if output:
+                all_lines = output.split("\n")
+                preview = all_lines if self.expanded else all_lines[:5]
+                remaining = len(all_lines) - len(preview)
+                lines.extend(t.fg("toolOutput", line) for line in preview)
+                if remaining > 0:
+                    lines.append(
+                        t.fg("muted", f"... ({remaining} more lines,")
+                        + " " + t.fg("dim", "ctrl+o") + t.fg("muted", " to expand") + t.fg("muted", ")")
+                    )
+            details = _get_field(result, "details") or {}
+            full_output_path = details.get("fullOutputPath") if isinstance(details, dict) else getattr(details, "fullOutputPath", None)
+            if full_output_path:
+                lines.append(t.fg("muted", f"Full output: {full_output_path}"))
+            return lines
         # Generic fallback (createResultFallback): first 10 lines + hint.
         output = text
         if output:
@@ -1188,6 +1218,10 @@ class TranscriptRenderer:
                     t.fg("muted", f"... ({remaining} more lines,")
                     + " " + t.fg("dim", "ctrl+o") + t.fg("muted", " to expand") + t.fg("muted", ")")
                 )
+        details = _get_field(result, "details") or {}
+        full_output_path = details.get("fullOutputPath") if isinstance(details, dict) else getattr(details, "fullOutputPath", None)
+        if full_output_path:
+            lines.append(t.fg("muted", f"Full output: {full_output_path}"))
         return lines
 
     def _render_custom(self, msg, width: int) -> List[str]:
@@ -1501,6 +1535,7 @@ BUILTIN_COMMANDS = {
     "/compact": "Compact the session context",
     "/resume": "Resume another session",
     "/tree": "Browse and jump to session branches",
+    "/mcp": "Show MCP server status",
     "/trust": "Trust or distrust this project",
     "/settings": "Open the settings selector",
 }
@@ -3032,6 +3067,8 @@ class InteractiveApp:
             self._show_session_info()
         elif cmd == "/compact":
             self._compact()
+        elif cmd == "/mcp":
+            self._show_mcp_status()
         elif cmd == "/tree":
             self._open_overlay("tree")
         elif cmd == "/resume":
@@ -3074,6 +3111,17 @@ class InteractiveApp:
         self.transcript = [self.theme.style(line, fg="text") for line in info]
         self._view_start = None
         self._mark_dirty()
+    def _show_mcp_status(self):
+        manager = getattr(self.session, "mcp", None)
+        if manager is None:
+            lines = ["MCP is disabled for this session (--no-mcp)."]
+        else:
+            manager.wait_for_startup(timeout_ms=2000)
+            lines = manager.format_status().split("\n")
+        self.transcript = [self.theme.style(line, fg="text") for line in lines]
+        self._view_start = None
+        self._mark_dirty()
+
 
     def _new_session(self):
         from ..coding_agent.session_manager import SessionManager
@@ -3101,6 +3149,9 @@ class InteractiveApp:
                 self._submit_initial(initial_message)
             self._loop()
         finally:
+            manager = getattr(self.session, "mcp", None)
+            if manager is not None:
+                manager.close()
             self.terminal.exit_alt_screen()
             self.terminal.teardown()
             for wake_fd in (self._wake_r, self._wake_w):

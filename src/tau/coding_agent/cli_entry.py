@@ -255,6 +255,12 @@ def _run_interactive(session, settings_manager, initial_message, remaining_messa
     theme_name = settings_manager.get_theme() or "dark"
     hide_thinking = settings_manager.hide_thinking_block()
     app = InteractiveApp(session, theme_name=theme_name, hide_thinking=hide_thinking)
+    if getattr(session, "mcp", None) is not None:
+        def _mcp_notify(message, level="info"):
+            app.status_text = message
+            app._mark_dirty()
+
+        session.mcp._notify = _mcp_notify
     first = initial_message
     app.run(initial_message=first)
     # Queue any extra messages given on the command line after the first prompt.
@@ -373,6 +379,7 @@ def main(cli_args: Optional[list] = None) -> int:
         append_system_prompt=append_system_prompt_values,
         no_skills=parsed.no_skills,
         skill_paths=parsed.skills,
+        no_mcp=parsed.no_mcp,
     )
 
     if parsed.name:
@@ -392,7 +399,18 @@ def main(cli_args: Optional[list] = None) -> int:
 
     if app_mode == "interactive":
         return _run_interactive(session, settings_manager, initial_message, remaining_messages)
-    return run_print_mode(session, parsed, initial_message, remaining_messages)
+    if getattr(session, "mcp", None) is not None:
+        import sys as _sys
+
+        def _mcp_notify(message, level="info"):
+            print(f"tau: {message}", file=_sys.stderr)
+
+        session.mcp._notify = _mcp_notify
+    try:
+        return run_print_mode(session, parsed, initial_message, remaining_messages)
+    finally:
+        if getattr(session, "mcp", None) is not None:
+            session.mcp.close()
 
 
 def _list_models(search) -> int:

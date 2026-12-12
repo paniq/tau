@@ -65,7 +65,13 @@ State lives in `~/.tau/agent/`: `models.json` (provider registry), `settings.jso
   and OAuth-subscription providers are not.
 - **Extensions** — TypeScript extensions listed in `settings.json` are not executed; they
   appear in startup output for display only.
-- **Not implemented** — RPC mode / TypeScript SDK, MCP servers, prompt templates, login
+- **MCP** — stdio and streamable-HTTP servers from `mcp.json` connect in the background and
+  their tools register as `mcp__<server>__<tool>`; servers offering resources also get the
+  `list_mcp_resources` / `list_mcp_resource_templates` / `read_mcp_resource` tools.
+  `/mcp` shows server status. Not ported: OAuth sign-in for HTTP servers (a 401 fails the
+  server with a message), the experimental stateless protocol revision, and server
+  registration from extensions.
+- **Not implemented** — RPC mode / TypeScript SDK, prompt templates, login
   dialogs, version check / self-update, session sharing.
 
 ## Layout
@@ -77,5 +83,6 @@ src/tau/
   agent_core/    the agent loop and tool dispatch
   coding_agent/  sessions, tools, model runtime, settings, system prompt, CLI
   tui/           terminal UI: render loop, editor, key parsing, themes, color math
+  mcp/           MCP client: JSON-RPC, stdio and streamable-HTTP transports, config
 tools/           development helpers (PTY capture harness for UI testing)
 ```
