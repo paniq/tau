@@ -241,6 +241,14 @@ def with_insert_prompts(base: dict, flags: dict) -> dict:
     }
 
 
+def with_replace_match_prompts(base: dict, flags: dict) -> dict:
+    return {
+        "description": base["description"],
+        "snippet": base["snippet"],
+        "guidelines": [g["text"] for g in base.get("guidelines", [])],
+    }
+
+
 def with_undo_prompts(base: dict, flags: dict) -> dict:
     guidelines = [g["text"] for g in base.get("guidelines", [])]
     return {

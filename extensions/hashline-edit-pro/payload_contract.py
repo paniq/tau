@@ -63,6 +63,42 @@ def build_edit_tool_schema(require_path: bool):
     return {"type": "object", "properties": props, "required": required, "additionalProperties": True}
 
 
+def build_replace_match_tool_schema(require_path: bool):
+    props = {
+        "replace_from": {"type": "string", "description": "5-char anchor of the FIRST line of the range searched."},
+        "replace_to": {
+            "type": "string",
+            "description": "5-char anchor of the LAST line of the range searched; same as replace_from for a single line.",
+        },
+        "match": {
+            "type": "string",
+            "description": (
+                "The exact text to find inside the selected lines, copied from the served row: only the fragment "
+                "that changes, never text that replacement leaves unchanged. It must stay within one line and hold "
+                "text. Every occurrence inside the range is replaced; the text around each match is left untouched. "
+                "An occurrence whose edge touches an identifier character is refused with [E_MATCH_NOT_ISOLATED] "
+                "unless allowEmbeddedMatch is true."
+            ),
+        },
+        "replacement": {
+            "type": "string",
+            "description": (
+                "The exact replacement for every matched occurrence within the range. \"\" deletes the matches. "
+                "The text around each match is kept byte-for-byte."
+            ),
+        },
+        "allowEmbeddedMatch": {
+            "type": "boolean",
+            "description": "Replace inside a larger identifier too; set when replacing a fragment inside an identifier is intended.",
+        },
+    }
+    required = ["replace_from", "replace_to", "match", "replacement"]
+    if require_path:
+        props = {"path": PATH_REQUIRED_SCHEMA, **props}
+        required = ["path", *required]
+    return {"type": "object", "properties": props, "required": required, "additionalProperties": True}
+
+
 # -- insert / transfer / replace_match request validation --------------------------
 
 INSERT_KS = {"path", "anchor", "direction", "text"}
