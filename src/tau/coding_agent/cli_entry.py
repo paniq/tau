@@ -255,6 +255,9 @@ def _run_interactive(session, settings_manager, initial_message, remaining_messa
     theme_name = settings_manager.get_theme() or "dark"
     hide_thinking = settings_manager.hide_thinking_block()
     app = InteractiveApp(session, theme_name=theme_name, hide_thinking=hide_thinking)
+
+    if getattr(session, "extension_host", None) is not None:
+        session.extension_host.attach_app(app)
     if getattr(session, "mcp", None) is not None:
         def _mcp_notify(message, level="info"):
             app.status_text = message
@@ -269,6 +272,8 @@ def _run_interactive(session, settings_manager, initial_message, remaining_messa
             session.prompt(message)
         except Exception:
             pass
+    if getattr(session, "extension_host", None) is not None:
+        session.extension_host.fire_session_shutdown(reason="quit")
     return 0
 
 def main(cli_args: Optional[list] = None) -> int:
@@ -366,6 +371,18 @@ def main(cli_args: Optional[list] = None) -> int:
 
     custom_system_prompt = parsed.system_prompt
     append_system_prompt_values = parsed.append_system_prompt
+
+
+    # App mode: rpc not ported; json/print/interactive. Computed before the session so
+    # the extension host knows whether dialog-capable UI is available.
+    stdin_is_tty = sys.stdin.isatty()
+    stdout_is_tty = sys.stdout.isatty()
+    if parsed.mode == "json":
+        app_mode = "json"
+    elif parsed.print or not stdin_is_tty or not stdout_is_tty:
+        app_mode = "print"
+    else:
+        app_mode = "interactive"
     session = create_agent_session(
         cwd=cwd,
         session_manager=session_manager,
@@ -380,6 +397,9 @@ def main(cli_args: Optional[list] = None) -> int:
         no_skills=parsed.no_skills,
         skill_paths=parsed.skills,
         no_mcp=parsed.no_mcp,
+
+        mode="tui" if app_mode == "interactive" else "print",
+        has_ui=app_mode == "interactive",
     )
 
     if parsed.name:
@@ -387,15 +407,6 @@ def main(cli_args: Optional[list] = None) -> int:
 
     initial_message, remaining_messages = _build_initial_message(parsed, parsed.file_args)
 
-    # App mode: rpc not ported; json/print/interactive.
-    stdin_is_tty = sys.stdin.isatty()
-    stdout_is_tty = sys.stdout.isatty()
-    if parsed.mode == "json":
-        app_mode = "json"
-    elif parsed.print or not stdin_is_tty or not stdout_is_tty:
-        app_mode = "print"
-    else:
-        app_mode = "interactive"
 
     if app_mode == "interactive":
         return _run_interactive(session, settings_manager, initial_message, remaining_messages)

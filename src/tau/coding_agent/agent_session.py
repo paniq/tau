@@ -88,6 +88,7 @@ class AgentSession:
 
         self.skills = list(skills or [])
         self.mcp = None
+        self.extension_host = None  # set by ExtensionHost; None when extensions are off
         self._extra_prompt_sections: dict = {}
         # Seed the transcript from the session.
         self._context_files = load_project_context_files(cwd, self.agent_dir)
@@ -267,6 +268,8 @@ class AgentSession:
         if thinking_level is not None:
             self.set_thinking_level(thinking_level)
         self._rebuild_system_prompt(self.get_active_tool_names())
+        if self.extension_host is not None:
+            self.extension_host.fire_model_select(model)
 
     def get_thinking_level(self) -> str:
         return self.agent.thinking_level
@@ -306,6 +309,17 @@ class AgentSession:
         system_patch = self._prepare_prompt_and_tool_loadout()
         if system_patch:
             pending.append(system_patch)
+        if self.extension_host is not None:
+            injections, _system_override = self.extension_host.fire_before_agent_start()
+            for injection in injections:
+                pending.append({
+                    "role": "custom",
+                    "customType": injection.get("customType", ""),
+                    "content": injection.get("content", ""),
+                    "display": injection.get("display", False),
+                    "details": injection.get("details"),
+                    "timestamp": now_ms(),
+                })
         user_content = [{"type": "text", "text": text}] if not images else [{"type": "text", "text": text}] + list(images)
         pending.append({"role": "user", "content": user_content, "timestamp": now_ms()})
         self.agent.prompt(pending)
@@ -439,6 +453,9 @@ def create_agent_session(
     skill_paths: Optional[list] = None,
     no_mcp: bool = False,
     mcp_notify=None,
+    mode: str = "print",
+    has_ui: bool = False,
+    load_extensions: bool = True,
 ) -> AgentSession:
     """Port of createAgentSession: build the session with model, tools, and persistence metadata."""
     cwd = os.path.realpath(cwd)
@@ -533,6 +550,25 @@ def create_agent_session(
 
     session.set_active_tools_by_name(tool_names if tool_names is not None else ["read", "bash", "edit", "write"])
 
+
+    # Extensions: discover packages/dirs, register their tools and commands.
+    if load_extensions:
+        from ..extensions.host import ExtensionHost
+        from ..extensions.loader import discover_extension_paths, load_extensions
+
+        extension_paths = discover_extension_paths(settings_manager, cwd, agent_dir)
+        if extension_paths:
+            host = ExtensionHost(
+                session,
+                settings_manager,
+                model_runtime,
+                cwd=cwd,
+                agent_dir=agent_dir,
+                mode=mode,
+                has_ui=has_ui,
+            )
+            load_extensions(extension_paths, host)
+
     # MCP servers connect in the background; their tools join the active set as they register.
     if not no_mcp:
         from .mcp_integration import McpManager
@@ -549,4 +585,6 @@ def create_agent_session(
             allow_tools=allow_tools,
             notify=mcp_notify,
         )
+    if session.extension_host is not None:
+        session.extension_host.fire_session_start(reason="startup")
     return session

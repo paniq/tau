@@ -1715,6 +1715,11 @@ class InteractiveApp:
         except OSError:
             pass
 
+
+    def set_status(self, message: Optional[str] = None):
+        """Set the footer status line; extensions reach this via ctx.ui.notify."""
+        self.status_text = message
+        self._mark_dirty()
     def _on_session_event(self, event: dict):
         # Runs on the worker thread; a rendering bug here must never stall the agent loop.
         try:
@@ -2566,6 +2571,10 @@ class InteractiveApp:
         items = list(BUILTIN_COMMANDS.items())
         for skill in self.session.skills:
             items.append((f"/skill:{skill.name}", skill.description[:60]))
+        host = getattr(self.session, "extension_host", None)
+        if host is not None:
+            for name, cmd in host.get_commands().items():
+                items.append((f"/{name}", (cmd.get("description") or "")[:60]))
         return items
 
     def _text_before_caret(self) -> str:
@@ -3197,7 +3206,15 @@ class InteractiveApp:
             self._overlay_filter = ""
             self._open_overlay("sessions")
         else:
-            self.status_text = f"unknown command: {cmd} (try /help)"
+            host = getattr(self.session, "extension_host", None)
+            ext_cmd = host.get_commands().get(cmd[1:]) if host is not None else None
+            if ext_cmd is not None and ext_cmd.get("handler") is not None:
+                try:
+                    ext_cmd["handler"](arg, host.make_context())
+                except Exception as error:
+                    self.status_text = f"{cmd} failed: {error}"
+            else:
+                self.status_text = f"unknown command: {cmd} (try /help)"
         self._mark_dirty()
         return True
 
