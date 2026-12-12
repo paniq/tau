@@ -65,6 +65,12 @@ def reg_insert(api, flags=None):
             raise ValueError("[E_STALE_ANCHOR] The anchor was not served in this session. Call read() first.")
 
         def work(absolute, resolved):
+
+            from ..batch import batch_member_for, execute_batch_member
+
+            member = batch_member_for(tool_call_id)
+            if member is not None:
+                return execute_batch_member(member, target_path, resolved, cwd, signal)
             store = hash_store.load_hash_store()
             norm = read_norm_file(target_path, cwd, {"signal": signal, "maxLines": MAX_HASH_LINES, "store": store})
             file_lines = split_lines(norm["normalized"])

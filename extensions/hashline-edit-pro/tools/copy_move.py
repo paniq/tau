@@ -135,9 +135,16 @@ def _make_execute(kind, flags):
         refs, warnings = _parse_transfer_anchors(canonical)
         source_path = resolve_edit_target(canonical["source_from"], canonical["source_to"])
         dest_path = resolve_edit_target(canonical["anchor"])
-        return queued_edit(source_path, cwd, signal, lambda absolute, resolved: _run(
-            kind, refs, source_path, dest_path, cwd, signal, absolute, resolved, warnings, canonical.get("path")
-        ))
+        from ..batch import batch_member_for, execute_batch_member
+
+        member = batch_member_for(tool_call_id)
+
+        def work(absolute, resolved):
+            if member is not None:
+                return execute_batch_member(member, source_path, resolved, cwd, signal)
+            return _run(kind, refs, source_path, dest_path, cwd, signal, absolute, resolved, warnings, canonical.get("path"))
+
+        return queued_edit(source_path, cwd, signal, work)
 
     return {
         "name": kind,

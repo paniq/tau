@@ -136,7 +136,16 @@ def reg_replace_match(api, flags=None):
             provided_path=canonical.get("path"),
             cwd=cwd,
         )
-        return queued_edit(target_path, cwd, signal, lambda absolute, resolved: _run(canonical, refs, target_path, cwd, signal, absolute, resolved, [*warnings, *hints]))
+        from ..batch import batch_member_for, execute_batch_member
+
+        member = batch_member_for(tool_call_id)
+
+        def work(absolute, resolved):
+            if member is not None:
+                return execute_batch_member(member, target_path, resolved, cwd, signal)
+            return _run(canonical, refs, target_path, cwd, signal, absolute, resolved, [*warnings, *hints])
+
+        return queued_edit(target_path, cwd, signal, work)
 
     return {
         "name": "replace_match",

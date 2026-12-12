@@ -19,6 +19,7 @@ from .tools.grep import reg_grep
 from .write_hook import served_hash_echo_denial
 from .auto_read_all import build_auto_read_all_injection, auto_read_all_budget
 from .constants import AUTO_READ_ALL_CUSTOM_TYPE
+from .batch import plan_assistant_message, register_default_planners, finalize_turn
 from .tools.insert import reg_insert
 from .tools.undo import reg_undo, clear_undo
 from . import anchor_registry
@@ -47,6 +48,7 @@ def _auto_read_notice(path: str, cwd: str, mode: str):
 
 def activate(api):
     flags = current_edit_flags()
+    register_default_planners()
 
     for register in (reg_read, reg_replace, reg_replace_match, reg_insert, reg_copy, reg_move, reg_grep, reg_undo):
         api.register_tool(register(api, flags))
@@ -130,6 +132,17 @@ def activate(api):
         return {"message": {"customType": AUTO_READ_ALL_CUSTOM_TYPE, "content": injection["text"], "display": False}}
 
     api.on("before_agent_start", on_before_agent_start)
+
+    def on_message_end(event, ctx):
+        # Group multiple same-file edits in this assistant message into one batch commit.
+        message = event.get("message")
+        cwd = ctx.get("cwd") if isinstance(ctx, dict) else getattr(ctx, "cwd", None)
+        try:
+            plan_assistant_message(message, cwd)
+        except Exception:
+            pass
+
+    api.on("message_end", on_message_end)
 
     def clear_anchors_handler(args, ctx):
         anchor_registry.clear_registry()
