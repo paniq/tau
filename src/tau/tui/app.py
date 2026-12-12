@@ -1,0 +1,3176 @@
+"""Fullscreen interactive TUI for the Python port.
+
+A faithful-in-spirit recreation of tau's fullscreen interactive mode: alternate
+screen, scrollable transcript with streaming, multi-line editor, footer status
+bar, slash commands, and themed ANSI rendering.
+
+Scope notes vs the original TuiAltScreen: this covers the core interactive
+experience (transcript, editor, streaming, status, common slash commands,
+interrupt). It omits the tau-tui framework extras: LaTeX rendering, terminal
+image graphics, autocomplete overlays, mouse selection/copy-on-select, in-app
+search, and the full keybinding/undo/kill-ring editor stack.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import shutil
+import select
+import struct
+import subprocess
+import sys
+import termios
+import threading
+import tty
+import time
+from typing import List, Optional, Tuple
+
+from .theme import Theme, load_theme
+
+# ANSI helpers -----------------------------------------------------------------
+
+CSI = "\x1b["
+
+
+def _visible_width(text: str) -> int:
+    # Strip ANSI escape sequences, then measure.
+    import re
+
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", text)
+    plain = re.sub(r"\x1b\][^\x07]*\x07", "", plain)
+    return len(plain)
+
+
+_ESCAPE_RE = None
+
+
+def _cursor_styled(line: str, col: int) -> str:
+    """Insert the fake cursor (reverse video) at visible column `col`, skipping escapes."""
+    global _ESCAPE_RE
+    if _ESCAPE_RE is None:
+        _ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07|\x1b[@-Z\\-_]")
+    out = []
+    visible = 0
+    i = 0
+    while i < len(line):
+        if line[i] == "\x1b":
+            m = _ESCAPE_RE.match(line, i)
+            if m:
+                out.append(m.group(0))
+                i = m.end()
+                continue
+        if visible == col:
+            out.append("\x1b[7m" + line[i] + "\x1b[27m")
+            visible += 1
+        else:
+            out.append(line[i])
+            visible += 1
+        i += 1
+    if visible == col:
+        out.append("\x1b[7m \x1b[27m")
+    return "".join(out)
+
+
+def _truncate_to_width(text: str, width: int) -> str:
+    """Cut `text` to `width` visible characters, preserving ANSI escape sequences."""
+    global _ESCAPE_RE
+    if _ESCAPE_RE is None:
+        import re
+
+        _ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07|\x1b[@-Z\\-_]")
+    if _visible_width(text) <= width:
+        return text
+    result = []
+    visible = 0
+    i = 0
+    n = len(text)
+    while i < n and visible < width:
+        if text[i] == "\x1b":
+            m = _ESCAPE_RE.match(text, i)
+            if m:
+                result.append(m.group(0))
+                i = m.end()
+                continue
+        result.append(text[i])
+        visible += 1
+        i += 1
+    result.append("\x1b[0m")
+    return "".join(result)
+
+
+class Terminal:
+    def __init__(self):
+        self.fd = sys.stdin.fileno()
+        self.old_termios = None
+        self._size = (80, 24)
+
+    def setup(self):
+        self.old_termios = termios.tcgetattr(self.fd)
+        tty.setraw(self.fd)
+        self._update_size()
+
+    def teardown(self):
+        if self.old_termios is not None:
+            termios.tcsetattr(self.fd, termios.TCSADRAIN, self.old_termios)
+            self.old_termios = None
+
+    def _update_size(self):
+        try:
+            from fcntl import ioctl
+            import array
+            import struct
+
+            data = ioctl(self.fd, termios.TIOCGWINSZ, b"\x00" * 8)
+            rows, cols = struct.unpack("hh", data[:4])
+            if rows > 0 and cols > 0:
+                self._size = (rows, cols)
+        except Exception:
+            pass
+        try:
+            size = os.get_terminal_size(sys.stdout.fileno())
+            self._size = (size.lines, size.columns)
+        except Exception:
+            pass
+
+    @property
+    def rows(self) -> int:
+        return self._size[0]
+
+    @property
+    def cols(self) -> int:
+        return self._size[1]
+
+    def write(self, data: str):
+        os.write(sys.stdout.fileno(), data.encode("utf-8", errors="replace"))
+
+    def enter_alt_screen(self):
+        # Mouse tracking like the original (tui-alt-screen: 1000+1006), so wheel
+        # events reach the app and can scroll the transcript.
+        self.write(f"{CSI}?1049h{CSI}?25l{CSI}?1000h{CSI}?1002h{CSI}?1003h{CSI}?1006h")
+
+    def exit_alt_screen(self):
+        self.write(f"{CSI}?1006l{CSI}?1003l{CSI}?1002l{CSI}?1000l{CSI}?25h{CSI}?1049l")
+
+# Logo & path helpers --------------------------------------------------------
+
+CORAL = (228, 138, 122)
+BLUE = (79, 142, 179)
+YELLOW = (234, 182, 93)
+
+
+def _osc8_link(styled: str, raw_path: str, cwd: str) -> str:
+    """Port of render-utils linkPath: OSC 8 hyperlink around a styled path."""
+    from urllib.parse import quote
+
+    abs_path = raw_path if os.path.isabs(raw_path) else os.path.join(cwd, raw_path)
+    url = "file://" + quote(os.path.abspath(abs_path))
+    return f"\x1b]8;;{url}\x07{styled}\x1b]8;;\x07"
+
+
+def _strip_ansi(text: str) -> str:
+    return re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07|\x1b[@-Z\\-_]", "", text)
+
+
+def _kitty_support() -> bool:
+    if os.environ.get("KITTY_WINDOW_ID"):
+        return True
+    return os.environ.get("TERM_PROGRAM", "").lower() == "kitty"
+
+
+def _png_size(data: bytes) -> Tuple[int, int]:
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        return 0, 0
+    width, height = struct.unpack(">II", data[16:24])
+    return width, height
+
+
+def _kitty_transmit(image_id: int, b64: str) -> str:
+    """Transmit image bytes without displaying (a=t), chunked per the protocol."""
+    parts = []
+    chunk = 4096
+    for i in range(0, len(b64), chunk):
+        piece = b64[i : i + chunk]
+        more = 1 if i + chunk < len(b64) else 0
+        parts.append(f"\x1b_Ga=t,t=d,f=100,i={image_id},q=2,m={more};{piece}\x07")
+    return "".join(parts)
+
+# Loader animation frames (port of tau-tui components/loader.ts DEFAULT_FRAMES).
+SPINNER_FRAMES = ["⠋", "⠙", "", "⠸", "⠼", "", "⠦", "⠧", "⠇", "⠏"]
+
+
+def tau_logo_lines() -> Tuple[str, str]:
+    """Port of tau-logo.ts: four half-block cells in fixed brand colors.
+
+    Each cell shows two square pixels; the half blocks carry their second pixel
+    as the background color (the stem pixel over the bar's blue, the foot pixel
+    over the stem's blue).
+    """
+    reset = "\x1b[0m"
+
+    def fg(rgb):
+        return f"\x1b[38;2;{rgb[0]};{rgb[1]};{rgb[2]}m"
+
+    def bg(rgb):
+        return f"\x1b[48;2;{rgb[0]};{rgb[1]};{rgb[2]}m"
+
+    top = f"{fg(CORAL)}▀{reset}{fg(CORAL)}{bg(BLUE)}▀{reset}{fg(CORAL)}▀{reset}{fg(CORAL)}▀{reset}"
+    bottom = f" {fg(YELLOW)}{bg(BLUE)}▄{reset}{fg(YELLOW)}▄{reset} "
+    return top, bottom
+
+
+def format_cwd_for_footer(cwd: str) -> str:
+    """Port of footer.ts formatCwdForFooter: shorten home to ~."""
+    home = os.path.expanduser("~")
+    if not home:
+        return cwd
+    resolved_cwd = os.path.realpath(os.path.abspath(cwd))
+    resolved_home = os.path.realpath(home)
+    relative = os.path.relpath(resolved_cwd, resolved_home)
+    if relative == ".":
+        relative = ""
+    inside = relative == "" or (
+        relative != ".." and not relative.startswith(".." + os.sep) and not os.path.isabs(relative)
+    )
+    if not inside:
+        return cwd
+    return "~" if relative == "" else f"~{os.sep}{relative}"
+
+
+def shorten_home_path(path: str) -> str:
+    """Port of utils/paths.ts shortenHomePath."""
+    home = os.path.expanduser("~")
+    if not home or not os.path.isabs(path):
+        return path
+    resolved = os.path.abspath(path)
+    resolved_home = os.path.abspath(home)
+    if not (resolved == resolved_home or resolved.startswith(resolved_home + os.sep)):
+        return path
+    relative = os.path.relpath(resolved, resolved_home)
+    return "~" if relative == "." else f"~{os.sep}{relative}"
+def _get_field(obj, *names):
+    """Read a field from a dict (any of `names`) or an object attribute (camel or snake)."""
+    if isinstance(obj, dict):
+        for name in names:
+            if name in obj:
+                return obj[name]
+        return None
+    for name in names:
+        value = getattr(obj, name, None)
+        if value is not None:
+            return value
+        snake = re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
+        value = getattr(obj, snake, None)
+        if value is not None:
+            return value
+    return None
+
+# Key parsing ----------------------------------------------------------------
+
+
+class KeyParser:
+    """Parses a byte buffer into key events. Returns (key, rest_buffer)."""
+
+    def __init__(self):
+        self.buffer = ""
+
+    def feed(self, text: str):
+        self.buffer += text
+
+    def next_key(self) -> Optional[Tuple[str, dict]]:
+        buf = self.buffer
+        if not buf:
+            return None
+        ch = buf[0]
+        # Control characters
+        if ch == "\r":
+            # Could be Enter, or Alt+Enter (ESC already consumed) -> plain Enter
+            self.buffer = buf[1:]
+            return ("enter", {})
+        if ch == "\n":
+            self.buffer = buf[1:]
+            return ("newline", {})  # Ctrl+J
+        if ch == "\t":
+            self.buffer = buf[1:]
+            return ("tab", {})
+        if ch == "\x7f" or ch == "\x08":
+            self.buffer = buf[1:]
+            return ("backspace", {})
+        if ch == "\x1b":
+            if len(buf) == 1:
+                return None  # incomplete, wait for more
+            if buf[1] == "\r":
+                self.buffer = buf[2:]
+                return ("alt+enter", {})
+            if buf[1] == "[" or buf[1] == "O":
+                return self._parse_csi(buf)
+            # Alt+<char>
+            self.buffer = buf[2:]
+            if buf[1] == "\x7f":
+                return ("delete_word_left", {})
+            return ("alt+" + buf[1], {})
+        if ord(ch) < 32:
+            self.buffer = buf[1:]
+            return ("ctrl+" + chr(ord(ch) + 96), {})
+        # Printable: consume a full UTF-8 sequence.
+        length = self._utf8_len(ch)
+        self.buffer = buf[length:]
+        return ("char", {"char": buf[:length]})
+
+    def _utf8_len(self, ch: str) -> int:
+        code = ord(ch)
+        if code < 0x80:
+            return 1
+        if code < 0xE0:
+            return 2
+        if code < 0xF0:
+            return 3
+        return 4
+
+    def _parse_csi(self, buf: str) -> Optional[Tuple[str, dict]]:
+        # buf starts with ESC [ or ESC O
+        if buf[2:3] == "<":
+            # SGR mouse sequence: ESC [ < btn;col;row (M=press, m=release)
+            i = 3
+            while i < len(buf) and buf[i] not in "Mm":
+                i += 1
+            if i >= len(buf):
+                return None  # incomplete
+            final = buf[i]
+            params = buf[3:i]
+            self.buffer = buf[i + 1 :]
+            try:
+                parts = [int(p) for p in params.split(";")]
+            except ValueError:
+                parts = []
+            button = parts[0] if parts else -1
+            col = parts[1] if len(parts) > 1 else 0
+            row = parts[2] if len(parts) > 2 else 0
+            info = {"button": button, "col": col, "row": row}
+            if final == "m":
+                return ("mouse_release", info)
+            if button == 35:
+                return ("mouse_motion", info)
+            if button == 64:
+                return ("wheel_up", info)
+            if button == 65:
+                return ("wheel_down", info)
+            return ("mouse_press", info)
+        i = 2
+        if buf[i:i+1] == "O":
+            i = 2
+        params = ""
+        while i < len(buf) and (buf[i].isdigit() or buf[i] == ";"):
+            params += buf[i]
+            i += 1
+        if i >= len(buf):
+            return None  # incomplete
+        final = buf[i]
+        self.buffer = buf[i+1:]
+        parts = params.split(";") if params else []
+        modifiers = 0
+        if len(parts) >= 2:
+            try:
+                modifiers = int(parts[1]) - 1
+            except ValueError:
+                modifiers = 0
+        if final == "A":
+            return ("up", {"modifiers": modifiers})
+        if final == "B":
+            return ("down", {"modifiers": modifiers})
+        if final == "C":
+            return ("right", {"modifiers": modifiers})
+        if final == "D":
+            return ("left", {"modifiers": modifiers})
+        if final == "H":
+            return ("home", {"modifiers": modifiers})
+        if final == "F":
+            return ("end", {"modifiers": modifiers})
+        if final == "~":
+            if params.startswith("1") or params.startswith("7"):
+                return ("home", {})
+            if params.startswith("4") or params.startswith("8"):
+                return ("end", {})
+            if params.startswith("3"):
+                return ("delete", {})
+            if params.startswith("5"):
+                return ("pageup", {})
+            if params.startswith("6"):
+                return ("pagedown", {})
+            if params.startswith("2") and "2" in params:
+                # shift+enter style: ESC[27;2;13~
+                return ("shift+enter", {})
+        if final == "Z":
+            return ("shift+tab", {})
+        if final == "P":
+            return ("f1", {})
+        return ("unknown", {"final": final, "params": params})
+
+
+# Editor ---------------------------------------------------------------------
+
+
+class Editor:
+    # Keybindings follow the micro editor's defaults (navigation and text
+    # operations); tau's own bindings (ctrl+c/ctrl+d/ctrl+x) take precedence
+    # where they collide.
+    def __init__(self):
+        self.lines: List[str] = [""]
+        self.row = 0
+        self.col = 0
+        self.sel_anchor: Optional[Tuple[int, int]] = None
+        self._undo: List[Tuple[List[str], int, int]] = []
+        self._redo: List[Tuple[List[str], int, int]] = []
+        self._clipboard: List[str] = []
+
+    def text(self) -> str:
+        return "\n".join(self.lines)
+
+    # -- undo/redo
+
+    def _state(self) -> Tuple[List[str], int, int]:
+        return ([line for line in self.lines], self.row, self.col)
+
+    def _restore(self, state) -> None:
+        self.lines, self.row, self.col = state[0], state[1], state[2]
+        self.sel_anchor = None
+
+    def _mutate(self) -> None:
+        self._undo.append(self._state())
+        if len(self._undo) > 200:
+            self._undo.pop(0)
+        self._redo.clear()
+
+    def undo(self) -> None:
+        if not self._undo:
+            return
+        self._redo.append(self._state())
+        self._restore(self._undo.pop())
+
+    def redo(self) -> None:
+        if not self._redo:
+            return
+        self._undo.append(self._state())
+        self._restore(self._redo.pop())
+
+    # -- selection
+
+    def has_selection(self) -> bool:
+        return self.sel_anchor is not None and self.sel_anchor != (self.row, self.col)
+
+    def _sel_bounds(self) -> Tuple[Tuple[int, int], Tuple[int, int]]:
+        anchor = self.sel_anchor or (self.row, self.col)
+        caret = (self.row, self.col)
+        return (min(anchor, caret), max(anchor, caret))
+
+    def selected_text(self) -> str:
+        if not self.has_selection():
+            return ""
+        (r0, c0), (r1, c1) = self._sel_bounds()
+        if r0 == r1:
+            return self.lines[r0][c0:c1]
+        parts = [self.lines[r0][c0:]]
+        parts.extend(self.lines[r0 + 1 : r1])
+        parts.append(self.lines[r1][:c1])
+        return "\n".join(parts)
+
+    def delete_selection(self) -> str:
+        if not self.has_selection():
+            return ""
+        self._mutate()
+        (r0, c0), (r1, c1) = self._sel_bounds()
+        text = self.selected_text()
+        if r0 == r1:
+            self.lines[r0] = self.lines[r0][:c0] + self.lines[r0][c1:]
+        else:
+            self.lines[r0] = self.lines[r0][:c0] + self.lines[r1][c1:]
+            del self.lines[r0 + 1 : r1 + 1]
+        self.row, self.col = r0, c0
+        self.sel_anchor = None
+        return text
+
+    def select_all(self) -> None:
+        self.sel_anchor = (0, 0)
+        self.row = len(self.lines) - 1
+        self.col = len(self.lines[self.row])
+
+    def _start_move(self, extend: bool) -> None:
+        if extend:
+            if self.sel_anchor is None:
+                self.sel_anchor = (self.row, self.col)
+        else:
+            self.sel_anchor = None
+
+    # -- basic movement
+
+    def insert(self, ch: str):
+        self._mutate()
+        if self.has_selection():
+            self.delete_selection()
+        line = self.lines[self.row]
+        self.lines[self.row] = line[: self.col] + ch + line[self.col :]
+        self.col += len(ch)
+
+    def insert_newline(self):
+        self._mutate()
+        if self.has_selection():
+            self.delete_selection()
+        line = self.lines[self.row]
+        rest = line[self.col :]
+        self.lines[self.row] = line[: self.col]
+        self.lines.insert(self.row + 1, rest)
+        self.row += 1
+        self.col = 0
+
+    def backspace(self):
+        self._mutate()
+        if self.delete_selection():
+            return
+        if self.col > 0:
+            line = self.lines[self.row]
+            self.lines[self.row] = line[: self.col - 1] + line[self.col :]
+            self.col -= 1
+        elif self.row > 0:
+            prev = self.lines[self.row - 1]
+            self.col = len(prev)
+            self.lines[self.row - 1] = prev + self.lines[self.row]
+            self.lines.pop(self.row)
+            self.row -= 1
+
+    def delete_forward(self):
+        self._mutate()
+        if self.delete_selection():
+            return
+        line = self.lines[self.row]
+        if self.col < len(line):
+            self.lines[self.row] = line[: self.col] + line[self.col + 1 :]
+        elif self.row < len(self.lines) - 1:
+            self.lines[self.row] = line + self.lines[self.row + 1]
+            self.lines.pop(self.row + 1)
+
+    def delete_word_left(self):
+        self._mutate()
+        if self.delete_selection():
+            return
+        line = self.lines[self.row]
+        i = self.col
+        while i > 0 and line[i - 1] in " \t":
+            i -= 1
+        while i > 0 and line[i - 1] not in " \t":
+            i -= 1
+        if i == self.col:
+            return
+        self.lines[self.row] = line[:i] + line[self.col:]
+        self.col = i
+
+    def cut_line(self):
+        # micro's ctrl+k: cut the current line (or the selection) into the clipboard.
+        self._mutate()
+        if self.has_selection():
+            self._clipboard = self.selected_text().split("\n")
+            self.delete_selection()
+            return
+        self._clipboard = [self.lines.pop(self.row)]
+        if not self.lines:
+            self.lines = [""]
+        if self.row >= len(self.lines) and self.row > 0:
+            self.row -= 1
+        self.col = 0
+        self.sel_anchor = None
+
+    def move_line_up(self):
+        if self.row == 0:
+            return
+        self._mutate()
+        self.lines[self.row - 1], self.lines[self.row] = self.lines[self.row], self.lines[self.row - 1]
+        self.row -= 1
+        self.col = min(self.col, len(self.lines[self.row]))
+        self.sel_anchor = None
+
+    def move_line_down(self):
+        if self.row >= len(self.lines) - 1:
+            return
+        self._mutate()
+        self.lines[self.row + 1], self.lines[self.row] = self.lines[self.row], self.lines[self.row + 1]
+        self.row += 1
+        self.col = min(self.col, len(self.lines[self.row]))
+        self.sel_anchor = None
+
+    def paste(self, text: Optional[str] = None):
+        source = text if text else ("\n".join(self._clipboard) if self._clipboard else "")
+        if not source:
+            return
+        self._mutate()
+        self.delete_selection()
+        lines = source.split("\n")
+        cur = self.lines[self.row]
+        first = cur[: self.col] + lines[0]
+        last = lines[-1] + cur[self.col :]
+        self.lines[self.row : self.row + 1] = [first, *lines[1:-1], last]
+        self.row += len(lines) - 1
+        self.col = len(lines[-1]) if len(lines) > 1 else len(first)
+        self.sel_anchor = None
+
+    def move_left(self, extend: bool = False):
+        self._start_move(extend)
+        if self.col > 0:
+            self.col -= 1
+        elif self.row > 0:
+            self.row -= 1
+            self.col = len(self.lines[self.row])
+
+    def move_right(self, extend: bool = False):
+        self._start_move(extend)
+        if self.col < len(self.lines[self.row]):
+            self.col += 1
+        elif self.row < len(self.lines) - 1:
+            self.row += 1
+            self.col = 0
+
+    def move_up(self, extend: bool = False):
+        self._start_move(extend)
+        if self.row > 0:
+            self.row -= 1
+            self.col = min(self.col, len(self.lines[self.row]))
+
+    def move_down(self, extend: bool = False):
+        self._start_move(extend)
+        if self.row < len(self.lines) - 1:
+            self.row += 1
+            self.col = min(self.col, len(self.lines[self.row]))
+
+    def word_left(self, extend: bool = False):
+        self._start_move(extend)
+        while True:
+            line = self.lines[self.row]
+            i = self.col
+            while i > 0 and line[i - 1] in " \t":
+                i -= 1
+            if i == 0:
+                if self.row == 0:
+                    return
+                self.row -= 1
+                self.col = len(self.lines[self.row])
+                continue
+            while i > 0 and line[i - 1] not in " \t":
+                i -= 1
+            self.col = i
+            return
+
+    def word_right(self, extend: bool = False):
+        self._start_move(extend)
+        while True:
+            line = self.lines[self.row]
+            i = self.col
+            while i < len(line) and line[i] in " \t":
+                i += 1
+            if i >= len(line):
+                if self.row >= len(self.lines) - 1:
+                    return
+                self.row += 1
+                self.col = 0
+                continue
+            while i < len(line) and line[i] not in " \t":
+                i += 1
+            self.col = i
+            return
+
+    def line_start(self, extend: bool = False):
+        self._start_move(extend)
+        self.col = 0
+
+    def line_end(self, extend: bool = False):
+        self._start_move(extend)
+        self.col = len(self.lines[self.row])
+
+    def smart_home(self, extend: bool = False):
+        self._start_move(extend)
+        target = len(self.lines[self.row]) - len(self.lines[self.row].lstrip())
+        self.col = 0 if self.col == target else target
+
+    def doc_start(self, extend: bool = False):
+        self._start_move(extend)
+        self.row, self.col = 0, 0
+
+    def doc_end(self, extend: bool = False):
+        self._start_move(extend)
+        self.row = len(self.lines) - 1
+        self.col = len(self.lines[self.row])
+
+    def para_up(self):
+        self._start_move(False)
+        i = self.row
+        while i > 0 and self.lines[i].strip():
+            i -= 1
+        self.row = i
+        self.col = 0
+
+    def para_down(self):
+        self._start_move(False)
+        i = self.row
+        while i < len(self.lines) - 1 and not self.lines[i + 1].strip():
+            i += 1
+        while i < len(self.lines) - 1 and self.lines[i + 1].strip():
+            i += 1
+        self.row = i
+        self.col = 0
+
+    def home(self):
+        self.smart_home()
+
+    def end(self):
+        self.line_end()
+
+    def clear(self):
+        self.lines = [""]
+        self.row = 0
+        self.col = 0
+        self.sel_anchor = None
+
+
+# Transcript rendering -------------------------------------------------------
+
+
+def _wrap_segments(segments: List[Tuple[str, dict]], width: int) -> List[List[Tuple[str, dict]]]:
+    """Wrap styled segments into lines no wider than `width` (visible chars)."""
+    if width <= 0:
+        width = 1
+    out_lines: List[List[Tuple[str, dict]]] = [[]]
+    cur_width = 0
+    for text, style in segments:
+        # Split on existing newlines, then wrap.
+        parts = text.split("\n")
+        for pi, part in enumerate(parts):
+            if pi > 0:
+                out_lines.append([])
+                cur_width = 0
+            start = 0
+            while start < len(part):
+                # Fit as much as possible.
+                remaining = width - cur_width
+                if remaining <= 0:
+                    out_lines.append([])
+                    cur_width = 0
+                    remaining = width
+                chunk = part[start : start + remaining]
+                # Avoid splitting in the middle; just take `remaining` chars.
+                out_lines[-1].append((chunk, style))
+                cur_width += len(chunk)
+                start += len(chunk)
+    # Drop a trailing empty line if the last line is empty and there was content.
+    return out_lines
+
+
+class TranscriptRenderer:
+    def __init__(self, theme: Theme, hide_thinking: bool):
+        self.theme = theme
+        self.hide_thinking = hide_thinking
+        self._hidden_thinking_label = "Thinking..."
+        self._results_by_id: dict = {}
+        self._thinking_overrides: dict = {}
+        self._meta: List[Optional[dict]] = []
+        self.cwd = os.getcwd()
+        self.expanded = False
+        self._streaming = False
+        self._search_query: Optional[str] = None
+        self._mermaid_cache: dict = {}
+        self.cell_size: Tuple[float, float] = (10.0, 20.0)
+        self._placements: dict = {}
+        self._collected: List[Tuple[int, int, int, int]] = []
+        self._image_data: dict = {}
+        self._image_ids: dict = {}
+        self._next_image_id = 1
+
+    def render_messages(self, messages: list, width: int, streaming: bool) -> List[str]:
+        # Tool results render inline with their tool call (like the original's
+        # ToolExecutionComponent), so index them by call id first.
+        self._results_by_id = {}
+        self._streaming = streaming
+        self._placements = {}
+        # Tool results render inline with their tool call, so index them first.
+        self._results_by_id = {}
+        for msg in messages:
+            role = msg.get("role") if isinstance(msg, dict) else getattr(msg, "role", None)
+            if role == "toolResult":
+                call_id = _get_field(msg, "toolCallId")
+                if call_id:
+                    self._results_by_id[call_id] = msg
+        lines: List[str] = []
+        for idx, msg in enumerate(messages):
+            before = len(self._meta)
+            self._collected = []
+            rendered = self._render_message(msg, width, streaming, first=not lines, msg_index=idx)
+            base = len(lines)
+            lines.extend(rendered)
+            for offset, image_id, cols, rows in self._collected:
+                self._placements[base + offset] = [(image_id, cols, rows)]
+            if len(self._meta) < before + len(rendered):
+                self._meta.extend([None] * (before + len(rendered) - len(self._meta)))
+        return lines
+
+    def _render_message(self, msg, width: int, streaming: bool, first: bool = False, msg_index: int = 0) -> List[str]:
+        role = msg.get("role") if isinstance(msg, dict) else getattr(msg, "role", None)
+        if role == "system":
+            return []
+        if role == "user":
+            return self._render_user(msg, width, first)
+        if role == "assistant":
+            return self._render_assistant(msg, width, streaming, msg_index)
+        if role == "toolResult":
+            # Rendered inline with the tool call block.
+            return []
+        if role in ("custom", "branchSummary", "compactionSummary", "bashExecution"):
+            return self._render_custom(msg, width)
+        return []
+
+    def _plain_content(self, msg) -> str:
+        content = msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", "")
+        if isinstance(content, str):
+            return content
+        texts = []
+        for block in content or []:
+            btype = block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
+            if btype == "text":
+                texts.append(block.get("text", "") if isinstance(block, dict) else getattr(block, "text", ""))
+        return "\n".join(texts)
+
+    def _render_user(self, msg, width: int, first: bool) -> List[str]:
+        # Port of UserMessageComponent: markdown bubble with outputPad=1 and
+        # paddingY=1, userMessageBg background, userMessageText foreground.
+        text = self._plain_content(msg)
+        t = self.theme
+        out = []
+        if not first:
+            out.append("")
+        out.append(self._bg_line("", width, "userMessageBg"))
+        for line in text.split("\n") or [""]:
+            filled = " " + line
+            styled = t.style(filled, bg="userMessageBg", fg="userMessageText")
+            fill = t.bg("userMessageBg", " " * max(0, width - _visible_width(filled)))
+            out.append(styled + fill)
+        content = msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", [])
+        if isinstance(content, list):
+            for block in content:
+                if _get_field(block, "type") == "image":
+                    img_lines, specs = self._image_block_lines(block, width)
+                    base = len(out)
+                    out.extend(img_lines)
+                    for image_id, cols, rows in specs:
+                        self._collected.append((base, image_id, cols, rows))
+        out.append(self._bg_line("", width, "userMessageBg"))
+        # OSC 133 shell-integration zones around the message (port of the
+        # UserMessageComponent zone markers).
+        if out:
+            out[0] = "\x1b]133;A\x07" + out[0]
+            out[-1] = out[-1] + "\x1b]133;B\x07\x1b]133;C\x07"
+        return out
+    def _render_assistant(self, msg, width: int, streaming: bool, msg_index: int = 0) -> List[str]:
+        # Port of AssistantMessageComponent: a spacer before the first visible block,
+        # trimmed text, outputPad=1 horizontal padding, no vertical padding.
+        content = msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", [])
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        out: List[str] = []
+        metas: List[Optional[dict]] = []
+        needs_spacer = True
+
+        def push(line: str, meta: Optional[dict] = None):
+            out.append(line)
+            metas.append(meta)
+
+        def add_spacer_if_needed():
+            nonlocal needs_spacer
+            if needs_spacer:
+                push("")
+                needs_spacer = False
+
+        def add_markdown(rendered, meta: Optional[dict] = None):
+            # `rendered` is already wrapped segment lines from _render_markdown.
+            add_spacer_if_needed()
+            for seg_line in rendered:
+                joined = self._join_line(seg_line)
+                push(" " + joined if joined else "", meta)
+
+        i = 0
+        run_index = 0
+        while i < len(content or []):
+            block = content[i]
+            btype = block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
+            if btype == "text":
+                text = block.get("text", "") if isinstance(block, dict) else getattr(block, "text", "")
+                if text.strip():
+                    add_markdown(self._render_markdown(text.strip(), width))
+            elif btype == "thinking":
+                thinking_blocks = []
+                while i < len(content):
+                    b = content[i]
+                    bt = b.get("type") if isinstance(b, dict) else getattr(b, "type", None)
+                    if bt != "thinking":
+                        break
+                    thinking = (b.get("thinking", "") if isinstance(b, dict) else getattr(b, "thinking", "")).strip()
+                    if thinking:
+                        thinking_blocks.append(thinking)
+                    i += 1
+                i -= 1
+                if not thinking_blocks:
+                    i += 1
+                    continue
+                current_run = run_index
+                run_index += 1
+                hidden = self._thinking_overrides.get((msg_index, current_run), self.hide_thinking)
+                meta = {"kind": "thinking", "msg": msg_index, "run": current_run}
+                if hidden:
+                    # Hidden run: an italic label line (hiddenThinkingLabel default "Thinking...").
+                    add_spacer_if_needed()
+                    label = self.theme.italic(self.theme.fg("thinkingText", self._hidden_thinking_label))
+                    push(" " + label, meta)
+                else:
+                    add_markdown(
+                        self._render_markdown("\n\n".join(thinking_blocks), width, fg="thinkingText", italic=True),
+                        meta=meta,
+                    )
+                needs_spacer = True
+            elif btype == "toolCall":
+                block_lines, block_images = self._render_tool_block(block, width)
+                base = len(out)
+                out.extend(block_lines)
+                metas.extend([None] * len(block_lines))
+                for offset, image_id, cols, rows in block_images:
+                    self._collected.append((base + offset, image_id, cols, rows))
+                needs_spacer = True
+            i += 1
+
+        # Stop-reason notices (port of the length/aborted/error branches).
+        t = self.theme
+        stop_reason = _get_field(msg, "stopReason")
+        has_tool_calls = any(
+            (b.get("type") if isinstance(b, dict) else getattr(b, "type", None)) == "toolCall" for b in content or []
+        )
+        if stop_reason == "length":
+            push("")
+            push(" " + t.fg("error", "Response was truncated before completion."))
+        elif not has_tool_calls and stop_reason in ("aborted", "error"):
+            error_message = _get_field(msg, "errorMessage")
+            if stop_reason == "aborted":
+                text = error_message if error_message and error_message != "Request was aborted" else "Operation aborted"
+            else:
+                text = f"Error: {error_message or 'Unknown error'}"
+            push("")
+            push(" " + t.fg("error", text))
+        self._meta.extend(metas)
+        # OSC 133 shell-integration zones around the message.
+        if out:
+            out[0] = "\x1b]133;A\x07" + out[0]
+            out[-1] = out[-1] + "\x1b]133;B\x07\x1b]133;C\x07"
+        return out
+    # -- tool call blocks
+
+    def _diff_lines(self, diff_text: str) -> List[str]:
+        t = self.theme
+        out = []
+        for line in diff_text.split("\n")[:40]:
+            if line.startswith("+"):
+                out.append(t.fg("success", line))
+            elif line.startswith("-"):
+                out.append(t.fg("error", line))
+            elif line.startswith("@") or line.startswith("---") or line.startswith("+++"):
+                out.append(t.fg("dim", line))
+            else:
+                out.append(t.fg("muted", line))
+        return out
+
+    def _bg_line(self, text: str, width: int, bg_token: str) -> str:
+        """Port of Box.applyBg: pad to width, then apply the background."""
+        filled = text + " " * max(0, width - _visible_width(text))
+        return self.theme.bg(bg_token, filled)
+
+    def _render_tool_block(self, block, width: int) -> List[str]:
+        """Port of ToolExecutionComponent: spacer, then a padded Box whose background
+        reflects state (pending while streaming, success/error once the result lands)."""
+        t = self.theme
+        call_id = block.get("id") if isinstance(block, dict) else getattr(block, "id", None)
+        name = block.get("name", "") if isinstance(block, dict) else getattr(block, "name", "")
+        args = block.get("arguments", {}) if isinstance(block, dict) else getattr(block, "arguments", {})
+        if not isinstance(args, dict):
+            args = {}
+        result = self._results_by_id.get(call_id)
+
+        bg_token = "toolPendingBg"
+        if result is not None:
+            is_error = bool(_get_field(result, "isError"))
+            bg_token = "toolErrorBg" if is_error else "toolSuccessBg"
+
+        content_lines = [self._format_tool_call_line(name, args)]
+        if name == "edit" and result is not None and not is_error:
+            details = _get_field(result, "details") or {}
+            diff_text = details.get("diff") if isinstance(details, dict) else getattr(details, "diff", None)
+            if diff_text:
+                content_lines.extend(self._diff_lines(diff_text))
+        if result is not None:
+            content_lines.extend(self._format_tool_result_lines(name, args, result))
+
+        lines = [""]
+        lines.append(self._bg_line("", width, bg_token))
+        for content_line in content_lines:
+            lines.append(self._bg_line(" " + content_line, width, bg_token))
+        lines.append(self._bg_line("", width, bg_token))
+        images: List[Tuple[int, int, int, int]] = []
+        if result is not None:
+            content = _get_field(result, "content")
+            if isinstance(content, list):
+                for block in content:
+                    if _get_field(block, "type") == "image":
+                        img_lines, specs = self._image_block_lines(block, width)
+                        base = len(lines)
+                        lines.extend(img_lines)
+                        for image_id, cols, rows in specs:
+                            images.append((base, image_id, cols, rows))
+        return lines, images
+
+    def _format_tool_call_line(self, name: str, args: dict) -> str:
+        """Port of the per-tool renderCall formats (core/tools/renderers/*)."""
+        t = self.theme
+
+        def path_display(raw, empty_fallback: Optional[str] = None):
+            if raw is None:
+                return t.fg("error", "[invalid arg]")
+            value = raw or empty_fallback
+            if not value:
+                return t.fg("toolOutput", "...")
+            styled = t.fg("accent", shorten_home_path(str(value)))
+            return _osc8_link(styled, str(value), self.cwd)
+
+        def arg_str(value):
+            if isinstance(value, str):
+                return value
+            return None if value is None else ""
+
+        title = lambda text: t.bold(t.fg("toolTitle", text))
+        if name == "bash":
+            command = arg_str(args.get("command"))
+            command_display = "[invalid arg]" if command is None else (command or t.fg("toolOutput", "..."))
+            line = title(f"$ {command_display}")
+            timeout = args.get("timeout")
+            if timeout:
+                line += t.fg("muted", f" (timeout {timeout}s)")
+            return line
+        if name == "read":
+            raw_path = arg_str(args.get("file_path", args.get("path")))
+            line = title("read") + " " + path_display(raw_path)
+            offset, limit = args.get("offset"), args.get("limit")
+            if offset is not None or limit is not None:
+                try:
+                    start = int(offset) if offset not in (None, "") else 1
+                    if limit not in (None, ""):
+                        count = int(limit)
+                        end = start + count - 1
+                        line += t.fg("warning", f":{start}-{end}" if end else f":{start}")
+                    else:
+                        line += t.fg("warning", f":{start}")
+                except (TypeError, ValueError):
+                    pass
+            return line
+        if name == "grep":
+            pattern = arg_str(args.get("pattern"))
+            raw_path = arg_str(args.get("path"))
+            path = "." if raw_path == "" else raw_path
+            text = title("grep") + " "
+            text += "[invalid arg]" if pattern is None else t.fg("accent", f"/{pattern or ''}/")
+            text += t.fg("toolOutput", f" in {'.' if path is None or path == '' else path}")
+            if args.get("glob"):
+                text += t.fg("toolOutput", f" ({args['glob']})")
+            if args.get("limit") is not None:
+                text += t.fg("toolOutput", f" limit {args['limit']}")
+            return text
+        if name == "find":
+            pattern = arg_str(args.get("pattern"))
+            raw_path = arg_str(args.get("path"))
+            path = "." if raw_path in (None, "") else raw_path
+            text = title("find") + " "
+            text += "[invalid arg]" if pattern is None else t.fg("accent", pattern or "")
+            text += t.fg("toolOutput", f" in {path}")
+            if args.get("limit") is not None:
+                text += t.fg("toolOutput", f" (limit {args['limit']})")
+            return text
+        if name in ("edit", "write", "ls"):
+            key = "file_path" if name != "ls" else "path"
+            raw_path = arg_str(args.get(key, args.get("path")))
+            empty_fallback = "." if name == "ls" else None
+            text = title(name) + " " + path_display(raw_path, empty_fallback)
+            if name == "ls" and args.get("limit") is not None:
+                text += t.fg("toolOutput", f" (limit {args['limit']})")
+            return text
+        # Generic fallback (port of formatToolCallWithArgs, collapsed).
+        header = title(name)
+        if not args:
+            return header
+        pairs = " ".join(f"{key}={json.dumps(value)}" for key, value in args.items())
+        if len(pairs) > 100:
+            pairs = pairs[:97] + "..."
+        return f"{header} {t.fg('muted', pairs)}"
+
+    def _format_tool_result_lines(self, name: str, args: dict, result) -> List[str]:
+        """Port of the per-tool renderResult formats (collapsed state)."""
+        t = self.theme
+        is_error = bool(_get_field(result, "isError"))
+        content = _get_field(result, "content") or []
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        text = ""
+        if isinstance(content, list):
+            texts = [
+                _get_field(b, "text") or ""
+                for b in content
+                if (b.get("type") if isinstance(b, dict) else getattr(b, "type", None)) == "text"
+            ]
+            text = "\n".join(texts)
+
+        lines: List[str] = []
+        if name == "bash":
+            output = text.strip()
+            if output:
+                all_lines = output.split("\n")
+                preview = all_lines if self.expanded else all_lines[-5:]
+                hidden = len(all_lines) - len(preview)
+                lines.append("")
+                if hidden > 0:
+                    lines.append(
+                        t.fg("muted", f"... ({hidden} earlier lines,")
+                        + " " + t.fg("dim", "ctrl+o") + t.fg("muted", " to expand") + t.fg("muted", ")")
+                    )
+                lines.extend(t.fg("toolOutput", line) for line in preview)
+            duration_ms = _get_field(result, "durationMs", "duration_ms")
+            if duration_ms is not None:
+                lines.append("")
+                lines.append(t.fg("muted", f"Took {format_tool_duration(duration_ms)}"))
+            return lines
+        if name == "read":
+            # Collapsed successful reads show nothing; expanded shows the content.
+            if is_error and text.strip():
+                lines.append("")
+                lines.append(t.fg("error", text.strip()))
+            elif self.expanded and text.strip():
+                lines.append("")
+                for shown in text.strip().split("\n")[:50]:
+                    lines.append(t.fg("toolOutput", shown))
+            return lines
+        if name == "write":
+            if is_error and text.strip():
+                lines.append("")
+                lines.append(t.fg("error", text.strip()))
+            return lines
+        if name in ("grep", "find", "ls"):
+            max_lines = 15 if name == "grep" else 20
+            output = text.strip()
+            if output:
+                all_lines = output.split("\n")
+                preview = all_lines if self.expanded else all_lines[:max_lines]
+                remaining = len(all_lines) - len(preview)
+                lines.append("")
+                lines.extend(t.fg("toolOutput", line) for line in preview)
+                if remaining > 0:
+                    lines.append(
+                        t.fg("muted", f"... ({remaining} more lines,")
+                        + " " + t.fg("dim", "ctrl+o") + t.fg("muted", " to expand") + t.fg("muted", ")")
+                    )
+            return lines
+        # Generic fallback (createResultFallback): first 10 lines + hint.
+        output = text
+        if output:
+            all_lines = output.split("\n")
+            preview = all_lines[:10]
+            remaining = len(all_lines) - len(preview)
+            lines.extend(t.fg("toolOutput", line) for line in preview)
+            if remaining > 0:
+                lines.append(
+                    t.fg("muted", f"... ({remaining} more lines,")
+                    + " " + t.fg("dim", "ctrl+o") + t.fg("muted", " to expand") + t.fg("muted", ")")
+                )
+        return lines
+
+    def _render_custom(self, msg, width: int) -> List[str]:
+        role = msg.get("role") if isinstance(msg, dict) else getattr(msg, "role", None)
+        t = self.theme
+        if role == "bashExecution":
+            command = msg.get("command", "") if isinstance(msg, dict) else getattr(msg, "command", "")
+            output = msg.get("output", "") if isinstance(msg, dict) else getattr(msg, "output", "")
+            exit_code = msg.get("exitCode") if isinstance(msg, dict) else getattr(msg, "exitCode", None)
+            t = self.theme
+            border = t.style("─" * width, fg="bashMode")
+            out = ["", border]
+            out.append(" " + t.bold(t.fg("bashMode", f"$ {command}")))
+            if output:
+                out.append("")
+                for line in output.split("\n")[-20:]:
+                    out.append(" " + t.fg("muted", line))
+            if exit_code not in (None, 0):
+                out.append("")
+                out.append(" " + t.fg("error", f"(exit {exit_code})"))
+            out.append(border)
+            return out
+        if role in ("branchSummary", "compactionSummary"):
+            summary = msg.get("summary", "") if isinstance(msg, dict) else getattr(msg, "summary", "")
+            return [t.style("— " + summary[:80], fg="dim", italic=True), ""]
+        return []
+
+    def _highlight_query(self, segs: List[Tuple[str, dict]]) -> List[Tuple[str, dict]]:
+        query = self._search_query
+        if not query:
+            return segs
+        out: List[Tuple[str, dict]] = []
+        lowered = query.lower()
+        for text, style in segs:
+            if not text:
+                out.append((text, style))
+                continue
+            lower = text.lower()
+            start = 0
+            while True:
+                idx = lower.find(lowered, start)
+                if idx < 0:
+                    out.append((text[start:], style))
+                    break
+                if idx > start:
+                    out.append((text[start:idx], style))
+                highlighted = dict(style)
+                highlighted["bg"] = "selectedBg"
+                out.append((text[idx : idx + len(query)], highlighted))
+                start = idx + len(query)
+        return out
+
+    def _render_markdown(self, text: str, width: int, fg: Optional[str] = None, italic: bool = False) -> List[List]:
+        """Lightweight markdown rendering into styled segment lines."""
+        t = self.theme
+        out: List[List] = []
+        lines = text.split("\n")
+        i = 0
+        in_code = False
+        code_lines: List[str] = []
+        code_lang: Optional[str] = None
+        while i < len(lines):
+            line = lines[i]
+            stripped = line.strip()
+            if stripped.startswith("```"):
+                if in_code:
+                    # Flush code block.
+                    if code_lang and code_lang.split()[0].lower() == "mermaid":
+                        out.extend(self._render_mermaid("\n".join(code_lines), width))
+                    else:
+                        out.extend(self._highlight_code("\n".join(code_lines), code_lang))
+                    out.append([])
+                    code_lines = []
+                    in_code = False
+                else:
+                    in_code = True
+                    code_lang = stripped[3:].strip() or None
+                i += 1
+                continue
+            if in_code:
+                code_lines.append(line)
+                i += 1
+                continue
+            if stripped.startswith("$$"):
+                from .latex import render_latex
+
+                if stripped.endswith("$$") and len(stripped) > 4:
+                    buf = [stripped[2:-2]]
+                    end = i + 1
+                else:
+                    buf = [stripped[2:]]
+                    end = i + 1
+                    while end < len(lines) and not lines[end].strip().endswith("$$"):
+                        buf.append(lines[end])
+                        end += 1
+                    if end < len(lines):
+                        tail = lines[end].strip()
+                        if tail != "$$":
+                            buf.append(tail[:-2])
+                        end += 1
+                rendered = render_latex("\n".join(buf), display=True)
+                if rendered is not None:
+                    out.append([(rendered, {"fg": fg})])
+                else:
+                    out.extend(self._render_markdown("\n".join(lines[i:end]), width, fg, italic))
+                i = end
+                continue
+            if not line:
+                out.append([])
+                i += 1
+                continue
+            if stripped.startswith("#"):
+                level = len(stripped) - len(stripped.lstrip("#"))
+                heading_text = stripped.lstrip("#").strip()
+                out.append([(heading_text, {"fg": fg or "mdHeading", "bold": True})])
+                i += 1
+                continue
+            if stripped.startswith(("- ", "* ")):
+                bullet = stripped[0]
+                content = stripped[2:]
+                segs = [(bullet + " ", {"fg": fg or "mdCode"})]
+                segs.extend(self._inline(content, fg, italic))
+                out.append(segs)
+                i += 1
+                continue
+            segs = self._inline(line, fg, italic)
+            out.append(segs)
+            i += 1
+        if in_code and code_lines:
+            out.extend(self._highlight_code("\n".join(code_lines), code_lang))
+            out.append([])
+        # Wrap and apply default fg.
+        result = []
+        for segs in out:
+            wrapped = _wrap_segments(segs, width)
+            for wl in wrapped:
+                result.append(self._highlight_query(wl))
+        return result
+
+    # Token colors for pygments-highlighted code blocks.
+    _PYGMENTS_COLORS = {
+        "Comment": "dim",
+        "Comment.Preproc": "mdHeading",
+        "Keyword": "accent",
+        "Keyword.Constant": "accent",
+        "Keyword.Namespace": "accent",
+        "Keyword.Type": "accent",
+        "Name.Builtin": "accent",
+        "Name.Class": "mdHeading",
+        "Name.Function": "mdHeading",
+        "Name.Decorator": "mdHeading",
+        "Name.Exception": "error",
+        "Literal": "success",
+        "Literal.String": "success",
+        "Literal.Number": "warning",
+        "Literal.Date": "warning",
+        "Operator": "muted",
+        "Punctuation": "muted",
+        "Error": "error",
+    }
+
+    def _image_id_for(self, raw: bytes) -> int:
+        import hashlib
+
+        digest = hashlib.sha256(raw).digest()
+        if digest not in self._image_ids:
+            self._image_ids[digest] = self._next_image_id
+            self._next_image_id += 1
+        return self._image_ids[digest]
+
+    def _image_block_lines(self, block, width: int) -> Tuple[List[str], List[Tuple[int, int, int, int]]]:
+        """Lines reserving space for one image block, plus kitty placements."""
+        data = _get_field(block, "data") or ""
+        mime = _get_field(block, "mime_type") or _get_field(block, "mimeType") or ""
+        try:
+            raw = base64.b64decode(data)
+        except Exception:
+            raw = b""
+        w_px, h_px = _png_size(raw)
+        if not _kitty_support() or not (w_px and h_px):
+            label = f"[image: {mime or 'unknown'}" + (f" {w_px}x{h_px}" if w_px else "") + "]"
+            return [" " + self.theme.fg("muted", label)], []
+        cell_w, cell_h = self.cell_size
+        cols = max(4, min(width - 2, round(w_px / cell_w)))
+        rows = max(1, min(30, round(h_px / cell_h)))
+        image_id = self._image_id_for(raw)
+        self._image_data[image_id] = data
+        return [""] * rows, [(image_id, cols, rows)]
+
+    def _render_mermaid(self, source: str, width: int) -> List[List]:
+        art = None if self._streaming else render_mermaid_art(source, self._mermaid_cache)
+        code_lines = [[(line, {"fg": "mdCodeBlock"})] for line in source.split("\n")]
+        if art is None:
+            return code_lines
+        warning = None
+        if art.get("warnings"):
+            warning = f"Mermaid diagram not rendered: {art['warnings'][0]}"
+        elif art["width"] > width:
+            warning = f"Mermaid diagram not rendered: needs {art['width']} columns, {width} available"
+        if warning:
+            return [[(warning, {"fg": "warning"})]] + code_lines
+        lines = []
+        for row in art["styled"]:
+            segs = []
+            for span in row:
+                token, bold = _MERMAID_ROLE_COLORS.get(span.get("r", "none"), ("text", False))
+                segs.append((span["t"], {"fg": token, "bold": bold}))
+            lines.append(segs)
+        return lines
+
+    def _highlight_code(self, code: str, lang: Optional[str]) -> List[List]:
+        """Syntax-highlight a code block with pygments (system library), as segment lines."""
+        try:
+            import pygments
+            from pygments.lexers import get_lexer_by_name, guess_lexer
+            from pygments.token import Token
+
+            lexer = None
+            if lang:
+                try:
+                    lexer = get_lexer_by_name(lang)
+                except Exception:
+                    lexer = None
+            if lexer is None:
+                lexer = guess_lexer(code)
+
+            def color_for(ttype):
+                t = ttype
+                while t is not None:
+                    name = str(t)
+                    key = name[len("Token."):] if name.startswith("Token.") else name
+                    color = self._PYGMENTS_COLORS.get(key)
+                    if color:
+                        return color
+                    t = t.parent
+                return "mdCodeBlock"
+
+            lines: List[List] = [[]]
+            for ttype, value in pygments.lex(code, lexer):
+                color = color_for(ttype)
+                parts = value.split("\n")
+                for idx, part in enumerate(parts):
+                    if idx > 0:
+                        lines.append([])
+                    if part:
+                        lines[-1].append((part, {"fg": color}))
+            return lines
+        except Exception:
+            return [[(line, {"fg": "mdCodeBlock"})] for line in code.split("\n")]
+
+    def _inline(self, text: str, fg: Optional[str], italic: bool) -> List[Tuple[str, dict]]:
+        """Parse inline **bold**, `code`, and *italic* into segments."""
+        import re
+
+        segs: List[Tuple[str, dict]] = []
+        pattern = re.compile(
+            r"(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*|(?<!\$)\$(?!\s)[^$\n]+?(?<!\s)\$(?!\$))"
+        )
+        pos = 0
+        for m in pattern.finditer(text):
+            if m.start() > pos:
+                segs.append((text[pos:m.start()], {"fg": fg, "italic": italic}))
+            token = m.group(0)
+            if token.startswith("**"):
+                segs.append((token[2:-2], {"fg": fg, "bold": True, "italic": italic}))
+            elif token.startswith("`"):
+                segs.append((token[1:-1], {"fg": fg or "mdCode", "italic": italic}))
+            elif token.startswith("$"):
+                from .latex import render_latex
+
+                rendered = render_latex(token[1:-1])
+                segs.append((rendered if rendered is not None else token, {"fg": fg, "italic": italic}))
+            else:
+                segs.append((token[1:-1], {"fg": fg, "italic": True}))
+            pos = m.end()
+        if pos < len(text):
+            segs.append((text[pos:], {"fg": fg, "italic": italic}))
+        return segs or [(text, {"fg": fg, "italic": italic})]
+
+    def _join_line(self, segments: List) -> str:
+        if not segments:
+            return ""
+        out = []
+        t = self.theme
+        for text, style in segments:
+            if not text:
+                continue
+            styled = t.style(
+                text,
+                fg=style.get("fg"),
+                bg=style.get("bg"),
+                bold=style.get("bold", False),
+                dim=style.get("dim", False),
+                italic=style.get("italic", False),
+            )
+            out.append(styled)
+        return "".join(out)
+
+# Application ----------------------------------------------------------------
+
+
+BUILTIN_COMMANDS = {
+    "/help": "Show help",
+    "/new": "Start a new session",
+    "/quit": "Quit tau (also /exit, /q)",
+    "/model": "Show or set the model",
+    "/thinking": "Set thinking level (<level>)",
+    "/name": "Set the session display name",
+    "/session": "Show session info",
+    "/clear": "Clear the transcript view",
+    "/compact": "Compact the session context",
+    "/resume": "Resume another session",
+    "/tree": "Browse and jump to session branches",
+    "/trust": "Trust or distrust this project",
+    "/settings": "Open the settings selector",
+}
+
+
+_LOVELY_MERMAID_CANDIDATES = (
+    os.environ.get("TAU_LOVELY_MERMAID"),
+    os.path.expanduser("~/devel/pi/node_modules/lovely-mermaid/dist/index.js"),
+)
+
+_MERMAID_ROLE_COLORS = {
+    "border": ("borderMuted", False),
+    "text": ("text", False),
+    "edge": ("accent", False),
+    "label": ("text", False),
+    "edgeLabel": ("text", False),
+    "title": ("accent", True),
+    "none": ("text", False),
+}
+
+
+def _node_binary() -> Optional[str]:
+    found = shutil.which("node")
+    if found:
+        return found
+    fallback = os.path.expanduser("~/.local/share/tau-node/current/bin/node")
+    return fallback if os.path.exists(fallback) else None
+
+
+def render_mermaid_art(source: str, cache: dict) -> Optional[dict]:
+    """Render mermaid source to Unicode art with lovely-mermaid (the renderer the
+    original TUI uses), executed through node. Returns None when unavailable or
+    unparsable; results are cached per source."""
+    if source in cache:
+        return cache[source]
+    result = None
+    node = _node_binary()
+    entry = next((p for p in _LOVELY_MERMAID_CANDIDATES if p and os.path.exists(p)), None)
+    if node and entry:
+        script = (
+            "import { readFileSync } from 'node:fs';"
+            f"import {{ render }} from {json.dumps(entry)};"
+            "const art = render(readFileSync(0, 'utf-8'));"
+            "if (art) console.log(JSON.stringify({ width: art.width, warnings: art.warnings,"
+            " plain: art.plain, styled: art.styled.map((r) => r.map((s) => ({ t: s.text, r: s.role }))) }));"
+        )
+        try:
+            proc = subprocess.run(
+                [node, "--input-type=module", "-e", script],
+                input=source, capture_output=True, text=True, timeout=10,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                result = json.loads(proc.stdout)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            result = None
+    cache[source] = result
+    return result
+
+
+def format_tool_duration(ms) -> str:
+    """Port of render-utils.ts formatToolDuration."""
+    seconds = ms / 1000
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    total_seconds = int(seconds)
+    minutes = total_seconds // 60
+    remainder = total_seconds % 60
+    if minutes < 60:
+        return f"{minutes}m {remainder}s"
+    hours = minutes // 60
+    return f"{hours}h {minutes % 60}m {remainder}s"
+
+
+def format_tokens(count: int) -> str:
+    if count < 1000:
+        return str(count)
+    if count < 10000:
+        return f"{count / 1000:.1f}k"
+    if count < 1000000:
+        return f"{round(count / 1000)}k"
+    if count < 10000000:
+        return f"{count / 1000000:.1f}M"
+    return f"{round(count / 1000000)}M"
+
+
+class InteractiveApp:
+    def __init__(self, session, theme_name: str = "dark", hide_thinking: bool = False):
+        self.session = session
+        self.theme = load_theme(theme_name)
+        self.hide_thinking = hide_thinking
+        self.terminal = Terminal()
+        self.editor = Editor()
+        self.parser = KeyParser()
+        self.renderer = TranscriptRenderer(self.theme, hide_thinking)
+
+        self.transcript: List[str] = []  # rendered transcript lines (ANSI)
+        # Absolute transcript line where the viewport starts; None = pinned to the bottom.
+        self._view_start: Optional[int] = None
+        self._last_start = 0
+        self._last_th = 0
+        self.history: List[str] = []
+        self.history_index: Optional[int] = None
+        self.running = False
+        self.should_exit = False
+        self.status_text: Optional[str] = None
+        self.streaming_message = None
+
+        self._dirty = threading.Event()
+        # Self-pipe: wakes the render loop's select the moment an event marks dirty.
+        self._wake_r, self._wake_w = os.pipe()
+        os.set_blocking(self._wake_r, False)
+        os.set_blocking(self._wake_w, False)
+        self._slash_menu: Optional[List[Tuple[str, str]]] = None
+        self.tools_expanded = False
+        self.overlay: Optional[dict] = None
+        self._slash_lock = False
+        self._transmitted: set = set()
+        self._pending_images: list = []
+        self._queued: List[str] = []
+        self._search: Optional[str] = None
+        self._search_pos = 0
+        self._overlay_filter = ""
+        self._compacting = False
+        self._mouse_sel: Optional[dict] = None
+        self._tree_filter = "all"
+        self._slash_kind: Optional[str] = None
+        self._slash_selected = 0
+        self._lock = threading.Lock()
+        self._worker: Optional[threading.Thread] = None
+        self._running_flag = False
+
+        self._git_branch: Optional[str] = None
+        self._git_branch_checked = False
+        self.session.subscribe(self._on_session_event)
+        self._startup_lines = self._build_startup_lines()
+
+    # -- session events (called from the worker thread)
+
+    def _mark_dirty(self):
+        self._dirty.set()
+        try:
+            os.write(self._wake_w, b"\x01")
+        except OSError:
+            pass
+
+    def _on_session_event(self, event: dict):
+        # Runs on the worker thread; a rendering bug here must never stall the agent loop.
+        try:
+            self._handle_session_event(event)
+        except Exception:
+            import traceback
+
+            traceback.print_exc(file=sys.stderr)
+        finally:
+            self._mark_dirty()
+
+    def _handle_session_event(self, event: dict):
+        etype = event.get("type")
+        if etype == "message_update":
+            self.streaming_message = event.get("message")
+            self._refresh_transcript()
+        elif etype == "message_end":
+            message = event.get("message")
+            role = message.get("role") if isinstance(message, dict) else getattr(message, "role", None)
+            if role == "assistant":
+                self.streaming_message = None
+            self._refresh_transcript()
+        elif etype in ("agent_end", "turn_end"):
+            self.streaming_message = None
+            self._refresh_transcript()
+            if etype == "agent_end":
+                self._drain_queue()
+                self._maybe_auto_compact()
+    def _refresh_transcript(self):
+        messages = list(self.session.messages)
+        with self._lock:
+            streaming = self.streaming_message
+        if streaming is not None:
+            # The partial assistant message lives only in the loop's context snapshot
+            # until message_end, so append it here to show live streaming.
+            messages.append(streaming)
+        width = max(20, self.terminal.cols)
+        rendered = self.renderer.render_messages(messages, width, self.running)
+        with self._lock:
+            self.transcript = rendered
+
+    # -- startup header & loaded resources
+
+    def _build_startup_lines(self) -> List[str]:
+        """Port of the startup header + loaded-resources block (interactive-mode.ts)."""
+        t = self.theme
+        from .. import __version__
+
+        def hint(keys: str, description: str) -> str:
+            return t.style(keys, fg="dim") + t.style(f" {description}", fg="muted")
+
+        sep = t.style(" · ", fg="muted")
+        hints = sep.join([
+            hint("escape", "interrupt"),
+            hint("ctrl+c", "copy"),
+            hint("ctrl+d", "exit"),
+            hint("/", "commands"),
+            hint("!", "bash"),
+            hint("ctrl+o", "more"),
+        ])
+        top, bottom = tau_logo_lines()
+        lines = [
+            "",
+            f" {top} {t.style('v' + __version__, fg='dim')}",
+            f" {bottom} {hints}",
+            " " + t.style("Press ctrl+o to show full startup help and loaded resources.", fg="dim"),
+            "",
+            " " + t.style("Tau can explain its own features and look up its docs. Ask it how to use or extend Tau.", fg="dim"),
+            "",
+        ]
+
+        # [Context]: context files plus APPEND_SYSTEM.md sources.
+        context_paths = [cf["path"] for cf in self.session._context_files]
+        for path in (
+            os.path.join(self.session.cwd, ".tau", "APPEND_SYSTEM.md"),
+            os.path.join(self.session.agent_dir, "APPEND_SYSTEM.md"),
+        ):
+            if os.path.isfile(path):
+                context_paths.append(path)
+        if context_paths:
+            lines.append("")
+            lines.append(t.style("[Context]", fg="mdHeading"))
+            for path in context_paths:
+                lines.append(t.style("  " + self._format_context_path(path), fg="dim"))
+            lines.append("")
+
+        # [Skills]: discovered skill names.
+        skill_names = sorted(skill.name for skill in self.session.skills)
+        if skill_names:
+            lines.append(t.style("[Skills]", fg="mdHeading"))
+            lines.append(t.style("  " + ", ".join(skill_names), fg="dim"))
+            lines.append("")
+
+        # [Extensions]: display-only; TS extensions cannot run in the port, but their
+        # basenames are listed for visual parity.
+        packages = self.session.settings_manager.get("packages") or []
+        ext_labels = sorted(os.path.basename(str(package)) for package in packages)
+        if ext_labels:
+            lines.append(t.style("[Extensions]", fg="mdHeading"))
+            lines.append(t.style("  " + ", ".join(ext_labels), fg="dim"))
+            lines.append("")
+
+        return lines
+
+    def _format_context_path(self, path: str) -> str:
+        """Port of interactive-mode formatContextPath: cwd-relative, else home-shortened.
+
+        Textual (no symlink resolution), matching the original's path.resolve.
+        """
+        cwd = os.path.abspath(self.session.cwd)
+        abs_path = os.path.abspath(path if os.path.isabs(path) else os.path.join(cwd, path))
+        try:
+            relative = os.path.relpath(abs_path, cwd)
+            if relative != ".." and not relative.startswith(".." + os.sep):
+                return relative
+        except ValueError:
+            pass
+        return shorten_home_path(path)
+
+    def _get_git_branch(self) -> Optional[str]:
+        if not self._git_branch_checked:
+            self._git_branch_checked = True
+            try:
+                result = subprocess.run(
+                    ["git", "-C", self.session.cwd, "branch", "--show-current"],
+                    capture_output=True, text=True, timeout=2,
+                )
+                branch = result.stdout.strip()
+                self._git_branch = branch or None
+            except (OSError, subprocess.SubprocessError):
+                self._git_branch = None
+        return self._git_branch
+
+    # -- footer
+
+    def _usage_totals(self) -> dict:
+        totals = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "cost": 0.0}
+        latest_hit_rate = None
+        for msg in self.session.messages:
+            role = msg.get("role") if isinstance(msg, dict) else getattr(msg, "role", None)
+            if role != "assistant":
+                continue
+            usage = msg.get("usage") if isinstance(msg, dict) else getattr(msg, "usage", None)
+            if not usage:
+                continue
+
+            def _get(u, key, default=0):
+                # Usage arrives as a dict (camelCase keys) or a dataclass (snake_case fields).
+                if isinstance(u, dict):
+                    value = u.get(key, None)
+                else:
+                    value = getattr(u, key, None)
+                    if value is None:
+                        snake = re.sub(r"(?<!^)(?=[A-Z])", "_", key).lower()
+                        value = getattr(u, snake, None)
+                return default if value is None else value
+            totals["input"] += _get(usage, "input")
+            totals["output"] += _get(usage, "output")
+            totals["cache_read"] += _get(usage, "cacheRead")
+            totals["cache_write"] += _get(usage, "cacheWrite")
+            cost = _get(usage, "cost")
+            if isinstance(cost, dict):
+                totals["cost"] += cost.get("total", 0) or 0
+            elif isinstance(cost, (int, float)):
+                totals["cost"] += cost
+            else:
+                totals["cost"] += getattr(cost, "total", 0) or 0
+            prompt_tokens = _get(usage, "input") + _get(usage, "cacheRead") + _get(usage, "cacheWrite")
+            if prompt_tokens > 0:
+                latest_hit_rate = _get(usage, "cacheRead") / prompt_tokens * 100
+        totals["latest_hit_rate"] = latest_hit_rate
+        return totals
+
+    def _footer_lines(self, width: int) -> List[str]:
+        """Port of footer.ts: cwd line, then usage stats left / model+thinking right."""
+        t = self.theme
+        session = self.session
+
+        # Line 1: cwd (+ git branch, + session name), dim.
+        pwd = format_cwd_for_footer(session.session_manager.get_cwd())
+        branch = self._get_git_branch()
+        if branch:
+            pwd = f"{pwd} ({branch})"
+        session_name = session.session_manager.get_session_name()
+        if session_name:
+            pwd = f"{pwd} • {session_name}"
+        lines = [t.style(pwd, fg="dim")]
+
+        # Line 2: token stats + context usage on the left, model + thinking on the right.
+        parts = []
+        totals = self._usage_totals()
+        if totals["input"]:
+            parts.append(f"↑{format_tokens(totals['input'])}")
+        if totals["output"]:
+            parts.append(f"↓{format_tokens(totals['output'])}")
+        if totals["cache_read"]:
+            parts.append(f"R{format_tokens(totals['cache_read'])}")
+        if totals["cache_write"]:
+            parts.append(f"W{format_tokens(totals['cache_write'])}")
+        if (totals["cache_read"] or totals["cache_write"]) and totals["latest_hit_rate"] is not None:
+            parts.append(f"CH{totals['latest_hit_rate']:.1f}%")
+        if totals["cost"]:
+            parts.append(f"${totals['cost']:.3f}")
+
+        model = session.agent.model
+        context_window = 0
+        if model is not None:
+            context_window = (
+                getattr(model, "context_window", None)
+                or (model.get("contextWindow") if isinstance(model, dict) else None)
+                or 0
+            )
+        percent = None
+        if context_window > 0:
+            from ..ai.estimate import estimate_context_tokens
+
+            estimate = estimate_context_tokens(list(session.messages))
+            percent = estimate["tokens"] / context_window * 100
+        auto_indicator = " (auto)" if session.settings_manager.compaction_enabled() else ""
+        if percent is None:
+            context_str = f"?/{format_tokens(context_window)}{auto_indicator}"
+        else:
+            context_str = f"{percent:.1f}%/{format_tokens(context_window)}{auto_indicator}"
+        if percent is not None and percent > 90:
+            context_str = t.style(context_str, fg="error")
+        elif percent is not None and percent > 70:
+            context_str = t.style(context_str, fg="warning")
+        parts.append(context_str)
+        stats_left = " ".join(parts)
+
+        # Right side: model name + thinking level, provider in parens when there are several.
+        if model is None:
+            right = "no-model"
+        else:
+            model_id = (
+                getattr(model, "id", None)
+                or (model.get("id") if isinstance(model, dict) else None)
+                or "no-model"
+            )
+            reasoning = getattr(model, "reasoning", False) or (
+                model.get("reasoning") if isinstance(model, dict) else False
+            )
+            if reasoning:
+                thinking_level = session.get_thinking_level() or "off"
+                right = (
+                    f"{model_id} • thinking off"
+                    if thinking_level == "off"
+                    else f"{model_id} • {thinking_level}"
+                )
+            else:
+                right = model_id
+            provider = getattr(model, "provider", None) or (
+                model.get("provider") if isinstance(model, dict) else None
+            )
+            if provider and len(session.model_runtime.get_provider_ids()) > 1:
+                right = f"({provider}) {right}"
+
+        # Layout: left-aligned stats, right-aligned model, min 2 spaces between.
+        left_width = _visible_width(stats_left)
+        if left_width > width:
+            stats_left = _truncate_to_width(stats_left, width)
+            left_width = _visible_width(stats_left)
+        min_padding = 2
+        right_width = _visible_width(right)
+        if left_width + min_padding + right_width <= width:
+            padding = " " * (width - left_width - right_width)
+            stats_line = t.style(stats_left, fg="dim") + t.style(padding + right, fg="dim")
+        else:
+            available = width - left_width - min_padding
+            if available > 0:
+                truncated_right = _truncate_to_width(right, available)
+                padding = " " * max(0, width - left_width - _visible_width(truncated_right))
+                stats_line = t.style(stats_left, fg="dim") + t.style(padding + truncated_right, fg="dim")
+            else:
+                stats_line = t.style(stats_left, fg="dim")
+        if self.status_text:
+            stats_line += t.style(" " + self.status_text, fg="warning")
+        lines.append(stats_line)
+        return lines
+    # -- render
+
+    def _view_start_index(self, total: int, height: int) -> int:
+        if self._view_start is None:
+            return max(0, total - height)
+        return min(self._view_start, max(0, total - height))
+
+    def _scroll_by(self, delta: int):
+        height = self._last_th or 1
+        total = len(self._startup_lines) + len(self.transcript)
+        start = max(0, self._view_start_index(total, height) + delta)
+        self._view_start = None if start >= total - height else start
+
+    def _render(self):
+        self.terminal._update_size()
+        rows, cols = self.terminal.rows, self.terminal.cols
+        footer = self._footer_lines(cols)
+        pending_lines = self._pending_lines(cols)
+        menu_lines = self._render_slash_menu(cols)
+        overlay_lines = self._render_overlay(cols)
+        editor_lines = self._render_editor(cols)
+        footer_height = len(footer)
+        editor_height = len(editor_lines) + len(menu_lines) + len(overlay_lines) + len(pending_lines)
+        transcript_height = max(1, rows - editor_height - footer_height)
+
+        frame: List[str] = []
+        # Transcript viewport (scroll_offset lines from the bottom).
+        visible_transcript = self._startup_lines + self.transcript
+        total = len(visible_transcript)
+        start = self._view_start_index(total, transcript_height)
+        viewport = visible_transcript[start:start + transcript_height]
+        # Scrolled to the very bottom again: go back to pinning.
+        if self._view_start is not None and start >= total - transcript_height:
+            self._view_start = None
+        self._last_start = start
+        self._last_th = transcript_height
+        pad = transcript_height - len(viewport)
+        if pad > 0:
+            viewport = viewport + [""] * pad
+        frame.extend(viewport[:transcript_height])
+        frame.extend(pending_lines)
+        frame.extend(overlay_lines)
+        frame.extend(menu_lines)
+        frame.extend(editor_lines)
+        frame.extend(footer)
+
+        out = [f"{CSI}H"]
+        if _kitty_support():
+            # Drop placements from the previous frame; they are re-placed below.
+            out.append("\x1b_Ga=d\x07")
+        last = len(frame) - 1
+        for i, line in enumerate(frame):
+            if i < transcript_height:
+                for image_id, pcols, prows in self.renderer._placements.get(start + i, ()):
+                    if image_id not in self._transmitted:
+                        self._transmitted.add(image_id)
+                        out.append(_kitty_transmit(image_id, self.renderer._image_data[image_id]))
+                    out.append(f"\x1b_Gi={image_id},c={pcols},r={prows},z=-1,C=1\x07")
+            if self._mouse_sel and i < transcript_height:
+                abs_line = self._last_start + i
+                (s_line, s_col), (e_line, e_col) = self._mouse_sel["start"], self._mouse_sel["end"]
+                if (s_line, s_col) > (e_line, e_col):
+                    s_line, s_col, e_line, e_col = e_line, e_col, s_line, s_col
+                if s_line <= abs_line <= e_line:
+                    c0 = s_col if abs_line == s_line else 0
+                    c1 = e_col if abs_line == e_line else cols
+                    line = self._apply_selection_highlight(line, c0, c1)
+            out.append(_truncate_to_width(line, cols))
+            out.append(f"{CSI}K")  # clear to end of this line
+            if i != last:
+                out.append("\r\n")  # return to col 0 and move down
+        # Cursor now sits at the end of the last drawn line; clear anything
+        # stale below the frame (a previous, taller render) without erasing this one.
+        out.append(f"{CSI}J")
+        # Place the cursor in the editor.
+        cursor_row = transcript_height + len(pending_lines) + len(menu_lines) + self.editor.row
+        cursor_col = self.editor.col
+        out.append(f"{CSI}{cursor_row + 1};{cursor_col + 1}H")
+        self.terminal.write("".join(out))
+
+    def _thinking_border_token(self) -> str:
+        # The editor border follows the model's thinking level (getThinkingBorderColor).
+        level = self.session.get_thinking_level() or "off"
+        return {
+            "off": "thinkingOff",
+            "minimal": "thinkingMinimal",
+            "low": "thinkingLow",
+            "medium": "thinkingMedium",
+            "high": "thinkingHigh",
+            "xhigh": "thinkingXhigh",
+            "max": "thinkingMax",
+        }.get(level, "thinkingOff")
+
+    def _render_editor(self, width: int) -> List[str]:
+        # The original editor is a bordered box with no prompt character; the border color
+        # tracks the thinking level, and while the agent runs the top border embeds the
+        # working status with its spinner (Loader frames at ~80ms).
+        t = self.theme
+        border_token = self._thinking_border_token()
+        border = t.style("─" * width, fg=border_token)
+        if (self._running_flag or self._compacting) and width > 10:
+            frame = SPINNER_FRAMES[int(time.time() / 0.08) % len(SPINNER_FRAMES)]
+            status = t.style(f"{frame} Working", fg=border_token)
+            top = t.style("── ", fg=border_token) + status + t.style(" " + "─" * (width - 10), fg=border_token)
+        else:
+            top = border
+        lines = []
+        ed = self.editor
+        sel = ed._sel_bounds() if ed.has_selection() else None
+        lines = []
+        for i, line in enumerate(ed.lines):
+            if sel and sel[0][0] <= i <= sel[1][0]:
+                c0 = sel[0][1] if i == sel[0][0] else 0
+                c1 = sel[1][1] if i == sel[1][0] else len(line)
+                line = line[:c0] + t.bg("selectedBg", line[c0:c1]) + line[c1:]
+            if i == ed.row:
+                # Fake cursor: reverse-video the character under the caret (the original
+                # resolves its cursor marker to reverse video; an empty cell reads as a
+                # white block). The hardware cursor stays hidden.
+                line = _cursor_styled(line, ed.col)
+            lines.append(line)
+        return [top, *lines, border]
+    # -- input handling
+
+    def _paste_clipboard(self):
+        for cmd in (["xclip", "-selection", "clipboard", "-o"], ["wl-paste"], ["pbpaste"]):
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if proc.returncode == 0 and proc.stdout:
+                self.editor.paste(proc.stdout)
+                return
+        # Image clipboard: attach it to the next prompt instead.
+        try:
+            proc = subprocess.run(
+                ["xclip", "-selection", "clipboard", "-t", "image/png", "-o"],
+                capture_output=True, timeout=5,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                self._pending_images.append(
+                    {"type": "image", "data": base64.b64encode(proc.stdout).decode(), "mimeType": "image/png"}
+                )
+                self.status_text = "image attached"
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
+        self.editor.paste()
+
+    def _apply_selection_highlight(self, line: str, c0: int, c1: int) -> str:
+        # Mouse selection gets its own, lighter blue than the theme's selectedBg
+        # (which the original never paints, relying on the terminal's own selection).
+        rgb = self.theme.colors.get("selectionBg")
+        if rgb is None:
+            from .okhsl import parse_color
+
+            rgb = parse_color("okhsl(233 41% 45%)")
+        if rgb is None:
+            return line
+        prefix = f"\x1b[48;2;{rgb[0]};{rgb[1]};{rgb[2]}m"
+        out = []
+        visible = 0
+        i = 0
+        in_sel = False
+        while i < len(line):
+            if line[i] == "\x1b":
+                m = _ESCAPE_RE.match(line, i)
+                if m:
+                    out.append(m.group(0))
+                    i = m.end()
+                    continue
+            now = c0 <= visible < c1
+            if now != in_sel:
+                out.append(prefix if now else "\x1b[49m")
+                in_sel = now
+            out.append(line[i])
+            visible += 1
+            i += 1
+        if in_sel:
+            out.append("\x1b[49m")
+        return "".join(out)
+
+    def _copy_selection(self):
+        sel = self._mouse_sel
+        if sel is None:
+            return
+        (s_line, s_col), (e_line, e_col) = sel["start"], sel["end"]
+        if (s_line, s_col) > (e_line, e_col):
+            s_line, s_col, e_line, e_col = e_line, e_col, s_line, s_col
+        visible = self._startup_lines + self.transcript
+        parts = []
+        for line_idx in range(s_line, min(e_line, len(visible) - 1) + 1):
+            text = _strip_ansi(visible[line_idx])
+            if line_idx == s_line:
+                text = text[s_col:]
+            if line_idx == e_line:
+                text = text[: e_col + 1]
+            parts.append(text)
+        text = "\n".join(parts).strip()
+        if not text:
+            return
+        for cmd in (["xclip", "-selection", "clipboard"], ["wl-copy"], ["pbcopy"]):
+            try:
+                subprocess.run(cmd, input=text, text=True, timeout=5, capture_output=True)
+                self.status_text = "copied"
+                return
+            except (OSError, subprocess.SubprocessError):
+                continue
+
+    def _copy_clipboard(self):
+        # app.message.copy: copy the selection if there is one, else the last assistant message.
+        text = self.editor.selected_text() if self.editor.has_selection() else None
+        if not text:
+            for msg in reversed(self.session.messages):
+                role = msg.get("role") if isinstance(msg, dict) else getattr(msg, "role", None)
+                if role != "assistant":
+                    continue
+                content = msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", [])
+                texts = []
+                for block in content or []:
+                    btype = block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
+                    if btype == "text":
+                        texts.append(block.get("text", "") if isinstance(block, dict) else getattr(block, "text", ""))
+                text = "\n".join(texts).strip()
+                break
+        if not text:
+            return
+        self._copy_to_clipboard(text)
+
+    def _copy_to_clipboard(self, text: str):
+        for cmd in (["xclip", "-selection", "clipboard"], ["wl-copy"], ["pbcopy"]):
+            try:
+                subprocess.run(cmd, input=text, text=True, timeout=5, capture_output=True)
+                self.status_text = "copied"
+                return
+            except (OSError, subprocess.SubprocessError):
+                continue
+
+    def _run_bash(self, command: str, exclude: bool):
+        import subprocess as _sp
+
+        self._running_flag = True
+        self.running = True
+        self._mark_dirty()
+        try:
+            proc = _sp.run(["bash", "-c", command], capture_output=True, text=True)
+            output = proc.stdout + proc.stderr
+            message = {
+                "role": "bashExecution",
+                "command": command,
+                "output": output,
+                "exitCode": proc.returncode,
+                "cancelled": False,
+                "truncated": False,
+                "excludeFromContext": exclude,
+                "timestamp": _now(),
+            }
+            self.session.session_manager.append_message(message)
+            if not exclude:
+                self.session.agent.messages.append(message)
+        except Exception as error:
+            self.status_text = str(error)
+        finally:
+            self._running_flag = False
+            self.running = False
+            self.streaming_message = None
+            self._refresh_transcript()
+            self._mark_dirty()
+
+    def _run_worker(self, text: str, images=None):
+        self._running_flag = True
+        self.running = True
+        self._mark_dirty()
+        try:
+            self.session.prompt(text, images)
+        except Exception as error:
+            self.status_text = str(error)
+        finally:
+            self._running_flag = False
+            self.running = False
+            self.streaming_message = None
+            self._refresh_transcript()
+            self._mark_dirty()
+
+    def _submit(self):
+        self._slash_menu = None
+        text = self.editor.text().strip()
+        if not text and not self._pending_images:
+            return
+        self.editor.clear()
+        if text.startswith("!"):
+            # Bash mode: run the command directly; `!!` excludes it from context.
+            self.history.append(text)
+            self.history_index = None
+            self.status_text = None
+            exclude = text.startswith("!!")
+            command = text[2:] if exclude else text[1:]
+            self._refresh_transcript()
+            self._worker = threading.Thread(target=self._run_bash, args=(command, exclude), daemon=True)
+            self._worker.start()
+            return
+        images = self._pending_images or None
+        self._pending_images = []
+        self._mouse_sel = None
+        if self._handle_command(text):
+            return
+        if self._running_flag:
+            # Queue as a follow-up / steering message.
+            self.session.steer({"role": "user", "content": [{"type": "text", "text": text}], "timestamp": _now()})
+            self.status_text = "queued"
+            self.editor.clear()
+            self._mark_dirty()
+            return
+        self.history.append(text)
+        self.history_index = None
+        self.editor.clear()
+        self._view_start = None
+        self.status_text = None
+        self._refresh_transcript()
+        self._worker = threading.Thread(target=self._run_worker, args=(text, images), daemon=True)
+        self._worker.start()
+
+    def _handle_key(self, key: str, info: dict):
+        if self.overlay is not None:
+            self._overlay_key(key, info)
+            self._mark_dirty()
+            return
+        if self._search is not None:
+            self._search_key(key, info)
+            self._mark_dirty()
+            return
+        if key in ("char", "backspace", "delete", "newline", "alt+enter", "shift+enter"):
+            self._slash_lock = False
+        if key == "char":
+            self.editor.insert(info["char"])
+        elif key == "tab":
+            if self._slash_menu:
+                self._accept_slash()
+        elif key == "enter":
+            if self._slash_menu:
+                kind = self._slash_kind
+                self._accept_slash()
+                if kind == "command":
+                    # Complete-and-run in one keystroke; path completions only fill in.
+                    self._submit()
+            else:
+                self._submit()
+        elif key in ("newline", "shift+enter"):
+            self.editor.insert_newline()
+        elif key == "alt+enter":
+            # app.message.followUp: queue a follow-up for after the current run.
+            self._queue_followup()
+        elif key == "backspace":
+            self.editor.backspace()
+        elif key == "delete":
+            self.editor.delete_forward()
+        elif key in ("left", "right"):
+            mod = info.get("modifiers", 0)
+            if mod in (4, 6):
+                if key == "left":
+                    self.editor.word_left(mod in (1, 5))
+                else:
+                    self.editor.word_right(mod in (1, 5))
+            elif mod == 3:
+                if key == "left":
+                    self.editor.line_start(True)
+                else:
+                    self.editor.line_end(True)
+            elif mod == 1:
+                if key == "left":
+                    self.editor.move_left(True)
+                else:
+                    self.editor.move_right(True)
+            elif key == "left":
+                self.editor.move_left()
+            else:
+                self.editor.move_right()
+        elif key in ("up", "down"):
+            mod = info.get("modifiers", 0)
+            if self._slash_menu and mod == 0:
+                if key == "up":
+                    self._slash_selected = max(0, self._slash_selected - 1)
+                else:
+                    self._slash_selected = min(len(self._slash_menu) - 1, self._slash_selected + 1)
+            elif mod == 4:
+                self.editor.doc_start() if key == "up" else self.editor.doc_end()
+            elif mod == 5:
+                self.editor.doc_start(True) if key == "up" else self.editor.doc_end(True)
+            elif mod == 2:
+                # app.message.dequeue: restore queued follow-ups into the editor.
+                self._dequeue()
+            elif mod == 1:
+                self.editor.move_up(True) if key == "up" else self.editor.move_down(True)
+            elif key == "up":
+                if self.editor.row == 0:
+                    self._history_prev()
+                else:
+                    self.editor.move_up()
+            elif self.editor.row == len(self.editor.lines) - 1:
+                self._history_next()
+            else:
+                self.editor.move_down()
+        elif key in ("home", "end"):
+            mod = info.get("modifiers", 0)
+            if mod == 4:
+                self.editor.doc_start() if key == "home" else self.editor.doc_end()
+            elif mod == 5:
+                if key == "home":
+                    self.editor.doc_start(True)
+                else:
+                    self._toggle_search()
+            elif mod == 1:
+                self.editor.smart_home(True) if key == "home" else self.editor.line_end(True)
+            elif mod == 3:
+                self.editor.line_start(True) if key == "home" else self.editor.line_end(True)
+            elif key == "home":
+                self.editor.smart_home()
+            else:
+                self.editor.line_end()
+        elif key == "ctrl+e":
+            self.editor.end()
+        elif key == "pageup":
+            self._scroll_by(-self.terminal.rows // 2)
+        elif key == "pagedown":
+            self._scroll_by(self.terminal.rows // 2)
+        elif key == "wheel_up":
+            self._scroll_by(-3)
+        elif key == "wheel_down":
+            self._scroll_by(3)
+        elif key == "mouse_press":
+            # Click on a thinking block toggles its visibility (the original's
+            # MouseRegion around the thinking component).
+            row = info.get("row", 0) - 1
+            if info.get("button") == 0 and 0 <= row < self._last_th:
+                # _meta is indexed against the message transcript, which starts
+                # below the startup header in the viewport.
+                line = self._last_start + row - len(self._startup_lines)
+                meta = self.renderer._meta[line] if 0 <= line < len(self.renderer._meta) else None
+                if meta and meta.get("kind") == "thinking":
+                    run_key = (meta["msg"], meta["run"])
+                    current = self.renderer._thinking_overrides.get(run_key, self.hide_thinking)
+                    self.renderer._thinking_overrides[run_key] = not current
+                    self._refresh_transcript()
+                abs_line = self._last_start + row
+                col = info.get("col", 1) - 1
+                self._mouse_sel = {"start": (abs_line, col), "end": (abs_line, col)}
+            elif info.get("button") == 0:
+                self._mouse_sel = None
+        elif key == "mouse_motion":
+            sel = self._mouse_sel
+            row = info.get("row", 0) - 1
+            if sel is not None and 0 <= row < self._last_th:
+                sel["end"] = (self._last_start + row, info.get("col", 1) - 1)
+        elif key == "mouse_release":
+            # Left release copies the selection (copy-on-select, like the original).
+            if info.get("button") == 32 and self._mouse_sel is not None:
+                self._copy_selection()
+        elif key == "escape":
+            if self._slash_menu:
+                self._slash_menu = None
+            elif self._running_flag:
+                # app.interrupt: only meaningful while the agent runs.
+                self.session.abort()
+                self.status_text = "interrupted"
+        elif key == "ctrl+o":
+            # app.tools.expand: toggle collapsed tool previews / read output.
+            self.tools_expanded = not self.tools_expanded
+            self.renderer.expanded = self.tools_expanded
+            self._refresh_transcript()
+        elif key == "ctrl+a":
+            self.editor.select_all()
+        elif key == "ctrl+z":
+            self.editor.undo()
+        elif key == "ctrl+y":
+            self.editor.redo()
+        elif key == "ctrl+k":
+            self.editor.cut_line()
+        elif key == "delete_word_left":
+            self.editor.delete_word_left()
+        elif key == "alt+{":
+            self.editor.para_up()
+        elif key == "alt+}":
+            self.editor.para_down()
+        elif key == "ctrl+v":
+            self._paste_clipboard()
+        elif key == "ctrl+x":
+            self._copy_clipboard()
+        elif key == "ctrl+c":
+            if self._running_flag:
+                self.session.abort()
+                self.status_text = "interrupted"
+            elif self.editor.has_selection():
+                # micro convention: with a selection, ctrl+c copies.
+                self._copy_to_clipboard(self.editor.selected_text())
+        elif key == "ctrl+d":
+            if not self.editor.text().strip() and not self._running_flag:
+                self.should_exit = True
+        elif key == "ctrl+l":
+            self._open_overlay("model")
+        elif key == "shift+tab":
+            self._cycle_thinking()
+        self._update_slash_menu()
+        self._mark_dirty()
+
+    # -- slash-command completion menu
+
+    def _slash_command_list(self) -> List[Tuple[str, str]]:
+        items = list(BUILTIN_COMMANDS.items())
+        for skill in self.session.skills:
+            items.append((f"/skill:{skill.name}", skill.description[:60]))
+        return items
+
+    def _text_before_caret(self) -> str:
+        lines = self.editor.lines
+        return "\n".join([*lines[: self.editor.row], lines[self.editor.row][: self.editor.col]])
+
+    def _update_slash_menu(self):
+        # After a completion the menu stays closed until the token is edited again.
+        if self._slash_lock:
+            self._slash_menu = None
+            return
+        line = self.editor.lines[self.editor.row]
+        upto = line[: self.editor.col]
+        words = upto.split()
+        word = words[-1] if words else ""
+        is_first_word = len(words) == 1
+        if word and word.startswith("/"):
+            if not is_first_word:
+                # Mid-line "/..." token: treat as a path, not a command.
+                self._slash_menu = self._path_candidates(word) or None
+                self._slash_kind = "path"
+                self._slash_selected = min(self._slash_selected, max(0, len(self._slash_menu or []) - 1))
+                return
+            token = word[1:]
+            candidates = self._slash_command_list()
+            if token:
+                filtered = [(n, d) for n, d in candidates if n[1:].startswith(token)]
+                if not filtered:
+                    filtered = self._fuzzy_matches(candidates, token)
+                if not filtered:
+                    # Looks like a path rather than a command name.
+                    self._slash_menu = self._path_candidates(word) or None
+                    self._slash_kind = "path"
+                    self._slash_selected = min(self._slash_selected, max(0, len(self._slash_menu or []) - 1))
+                    return
+            else:
+                filtered = candidates
+            self._slash_menu = filtered or None
+            self._slash_kind = "command"
+            self._slash_selected = min(self._slash_selected, max(0, len(filtered) - 1))
+            return
+        if word and word[0] in "./~":
+            # File-path completion for a mid-line argument token.
+            self._slash_menu = self._path_candidates(word) or None
+            self._slash_kind = "path"
+            self._slash_selected = min(self._slash_selected, max(0, len(self._slash_menu or []) - 1))
+            return
+        self._slash_menu = None
+        self._slash_kind = None
+        self._slash_selected = 0
+
+    def _fuzzy_matches(self, items: List[Tuple[str, str]], token: str) -> List[Tuple[str, str]]:
+        lowered = token.lower()
+        scored = []
+        for label, desc in items:
+            name = label[1:] if label.startswith("/") else label
+            hay = name.lower()
+            pos = 0
+            score = 0
+            ok = True
+            for ch in lowered:
+                idx = hay.find(ch, pos)
+                if idx < 0:
+                    ok = False
+                    break
+                score += idx - pos
+                pos = idx + 1
+            if ok:
+                scored.append((score, label, desc))
+        scored.sort(key=lambda entry: (entry[0], entry[1]))
+        return [(label, desc) for _, label, desc in scored]
+
+    def _path_candidates(self, token: str) -> List[Tuple[str, str]]:
+        expanded = os.path.expanduser(token)
+        head, tail = os.path.split(expanded)
+        search_dir = head if head else "."
+        try:
+            names = sorted(os.listdir(search_dir))
+        except OSError:
+            return []
+        out = []
+        for name in names:
+            if not tail and name.startswith("."):
+                continue
+            if tail and not name.startswith(tail):
+                continue
+            full = os.path.join(head, name) if head else name
+            is_dir = os.path.isdir(os.path.join(search_dir, name))
+            value = full + "/" if is_dir else full
+            label = name + "/" if is_dir else name
+            out.append((value, label))
+        return out[:20]
+
+    def _render_slash_menu(self, width: int) -> List[str]:
+        if not self._slash_menu:
+            return []
+        t = self.theme
+        out = []
+        for i, (name, description) in enumerate(self._slash_menu[:5]):
+            label = f" {name}"
+            if description:
+                room = max(0, width - _visible_width(label) - 3)
+                label += "  " + description[:room]
+            if i == self._slash_selected:
+                out.append(t.style(label.ljust(width), bg="selectedBg"))
+            else:
+                out.append(t.style(label, fg="text"))
+        return out
+
+    def _accept_slash(self):
+        if not self._slash_menu:
+            return
+        name = self._slash_menu[self._slash_selected][0]
+        line = self.editor.lines[self.editor.row]
+        upto = line[: self.editor.col]
+        word_start = upto.rfind(" ") + 1
+        before = line[:word_start]
+        after = line[self.editor.col :]
+        self.editor.lines[self.editor.row] = before + name + after
+        self.editor.col = word_start + len(name)
+        self._slash_menu = None
+        self._slash_lock = True
+
+    # -- session tree navigation
+
+    def _tree_items(self) -> List[Tuple[str, str, bool]]:
+        from ..coding_agent.session_manager import build_session_projection
+
+        sm = self.session.session_manager
+        projection = build_session_projection(sm.get_entries(), sm.get_leaf_id(), sm.by_id)
+        out = []
+        filt = self._tree_filter
+        for idx, pe in enumerate(projection["entries"]):
+            entry = pe["sourceEntry"]
+            etype = entry.get("type")
+            if etype == "message":
+                message = entry.get("message") or {}
+                role = message.get("role")
+                if filt == "user" and role not in ("user", "toolResult"):
+                    continue
+                content = message.get("content") or []
+                has_tools = any(
+                    (b.get("type") if isinstance(b, dict) else getattr(b, "type", None)) == "toolCall"
+                    for b in content
+                )
+                if filt == "no-tools" and role == "assistant" and has_tools:
+                    continue
+                texts = [
+                    (b.get("text", "") if isinstance(b, dict) else getattr(b, "text", ""))
+                    for b in content
+                    if (b.get("type") if isinstance(b, dict) else getattr(b, "type", None)) == "text"
+                ]
+                snippet = " ".join(texts).strip().replace("\n", " ")[:60]
+                label = f"{role}: {snippet}"
+            elif etype == "compaction":
+                if filt == "user":
+                    continue
+                label = "compaction: " + (entry.get("summary") or "")[:60].replace("\n", " ")
+            elif etype == "branch_summary":
+                if filt == "user":
+                    continue
+                label = "branch summary: " + (entry.get("summary") or "")[:60].replace("\n", " ")
+            else:
+                if filt in ("user", "no-tools"):
+                    continue
+                label = etype
+            if filt == "labeled" and not entry.get("label"):
+                continue
+            out.append((f"{idx:>3} {label}", entry.get("id"), False))
+        return out
+
+    def _tree_jump(self, entry_id: str):
+        from ..coding_agent.session_manager import build_session_projection
+
+        sm = self.session.session_manager
+        sm.set_leaf(entry_id)
+        projection = build_session_projection(sm.get_entries(), sm.get_leaf_id(), sm.by_id)
+        self.session.agent.messages = projection["messages"]
+        self.overlay = None
+        self._refresh_transcript()
+        self._mark_dirty()
+
+    # -- compaction
+
+    def _compact(self):
+        if self._running_flag or self._compacting:
+            self.status_text = "cannot compact while running"
+            return
+        self._compacting = True
+        self.status_text = "Compacting..."
+        self._mark_dirty()
+
+        def run():
+            try:
+                self.session.compact()
+                self.status_text = "compacted"
+            except Exception as error:
+                self.status_text = str(error)
+            finally:
+                self._compacting = False
+                self._refresh_transcript()
+                self._mark_dirty()
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _maybe_auto_compact(self):
+        sm = self.session.settings_manager
+        if not sm.compaction_enabled():
+            return
+        compaction_settings = sm.get("compaction") or {}
+        reserve = int(compaction_settings.get("reserveTokens", 16384))
+        model = self.session.agent.model
+        if model is None:
+            return
+        window = getattr(model, "context_window", None) or 0
+        if window <= 0:
+            return
+        from ..ai.estimate import estimate_context_tokens
+
+        estimate = estimate_context_tokens(list(self.session.messages))
+        if estimate["tokens"] > window - reserve:
+            self._compact()
+
+    # -- queued follow-ups and in-app search
+
+    def _queue_followup(self):
+        text = self.editor.text().strip()
+        if not text:
+            return
+        self.editor.clear()
+        self.history.append(text)
+        self.history_index = None
+        if self._running_flag:
+            self._queued.append(text)
+            self.status_text = "queued"
+        else:
+            images = self._pending_images or None
+            self._pending_images = []
+            self._refresh_transcript()
+            self._worker = threading.Thread(target=self._run_worker, args=(text, images), daemon=True)
+            self._worker.start()
+        self._refresh_transcript()
+        self._mark_dirty()
+
+    def _dequeue(self):
+        if not self._queued:
+            return
+        restored = "\n".join(self._queued)
+        self._queued = []
+        self.editor.lines = restored.split("\n")
+        self.editor.row = len(self.editor.lines) - 1
+        self.editor.col = len(self.editor.lines[-1])
+        self._update_slash_menu()
+        self._mark_dirty()
+
+    def _drain_queue(self):
+        if not self._queued or self._running_flag:
+            return
+        text = self._queued.pop(0)
+        self._refresh_transcript()
+        self._mark_dirty()
+        self._worker = threading.Thread(target=self._run_worker, args=(text,), daemon=True)
+        self._worker.start()
+
+    def _toggle_search(self):
+        if self._search is None:
+            self._search = ""
+            self._search_pos = 0
+        else:
+            self._search = None
+        self.renderer._search_query = self._search or None
+
+    def _search_positions(self) -> List[int]:
+        query = (self._search or "").lower()
+        if not query:
+            return []
+        return [i for i, line in enumerate(self.transcript) if query in _strip_ansi(line).lower()]
+
+    def _search_advance(self, step: int):
+        positions = self._search_positions()
+        if not positions:
+            return
+        self._search_pos = (self._search_pos + step) % len(positions)
+        absolute = len(self._startup_lines) + positions[self._search_pos]
+        self._view_start = max(0, absolute - max(1, self._last_th // 2))
+
+    def _search_key(self, key: str, info: dict):
+        if key == "char":
+            self._search += info["char"]
+            self._search_pos = 0
+        elif key == "backspace":
+            self._search = self._search[:-1]
+            self._search_pos = 0
+        elif key == "enter":
+            self._search_advance(1)
+        elif key == "newline":
+            self._search_advance(-1)
+        elif key == "escape":
+            self._toggle_search()
+            return
+        self.renderer._search_query = self._search or None
+
+    def _pending_lines(self, width: int) -> List[str]:
+        t = self.theme
+        lines = []
+        for text in self._queued:
+            shown = text if _visible_width(text) <= width - 12 else text[: width - 12] + "…"
+            lines.append(t.style(" queued ▸ " + shown, fg="dim"))
+        if self._search is not None:
+            count = len(self._search_positions())
+            label = f" search: {self._search}"
+            label += f"  ({(self._search_pos % count) + 1}/{count})" if count else "  (no matches)"
+            lines.append(t.style(" " + label, fg="muted"))
+        return lines
+
+    # -- selector overlays (model / thinking)
+
+    def _open_overlay(self, kind: str):
+        if kind == "thinking":
+            levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+            current = self.session.get_thinking_level()
+            items = [(level, level, level == current) for level in levels]
+        elif kind == "trust":
+            from ..coding_agent.trust_manager import get_entry
+
+            cwd = self.session.session_manager.get_cwd()
+            current = get_entry(cwd)
+            items = [
+                ("Trust this project", True, current is True),
+                ("Do not trust this project", False, current is False),
+            ]
+        elif kind == "settings":
+            sm = self.session.settings_manager
+            items = [
+                (f"theme: {sm.get_theme()}", ("theme",), False),
+                (f"editor padding: {sm.get_editor_padding_x()}", ("padding",), False),
+                (f"hardware cursor: {'on' if sm.show_hardware_cursor() else 'off'}", ("hwcursor",), False),
+                (f"quiet startup: {'on' if sm.get('quietStartup', False) else 'off'}", ("quiet",), False),
+                (f"compaction: {'on' if sm.compaction_enabled() else 'off'}", ("compaction",), False),
+            ]
+        elif kind == "tree":
+            items = self._tree_items()
+            selected = 0
+        elif kind == "sessions":
+            query = self._overlay_filter.lower()
+            items = []
+            for label, path in self._session_candidates():
+                if query and query not in label.lower() and query not in path.lower():
+                    continue
+                items.append((label, path, False))
+                if len(items) >= 20:
+                    break
+            selected = 0
+        else:
+            items = []
+            for model in self.session.model_runtime.get_available_snapshot():
+                label = f"{model.provider}/{model.id}"
+                if getattr(model, "reasoning", False):
+                    label += " • reasoning"
+                items.append((label, model, model is current))
+        if not items:
+            self.overlay = {"kind": kind, "items": [], "selected": 0}
+            if kind != "sessions":
+                self.status_text = "nothing to select"
+            return
+        selected = next((i for i, item in enumerate(items) if item[2]), 0)
+        self.overlay = {"kind": kind, "items": items, "selected": selected}
+
+    def _overlay_key(self, key: str, info: dict):
+        overlay = self.overlay
+        items = overlay["items"]
+        if overlay["kind"] == "sessions":
+            if key == "char":
+                self._overlay_filter += info.get("char", "")
+                self._open_overlay("sessions")
+                return
+            if key == "backspace":
+                self._overlay_filter = self._overlay_filter[:-1]
+                self._open_overlay("sessions")
+                return
+        if overlay["kind"] == "tree" and key == "char" and info.get("char") == "f":
+            cycles = ["all", "user", "no-tools", "labeled"]
+            self._tree_filter = cycles[(cycles.index(self._tree_filter) + 1) % len(cycles)]
+            self._open_overlay("tree")
+            return
+        if not items:
+            if key == "escape":
+                self.overlay = None
+            return
+        if key == "up":
+            overlay["selected"] = max(0, overlay["selected"] - 1)
+        elif key == "down":
+            overlay["selected"] = min(len(items) - 1, overlay["selected"] + 1)
+        elif key in ("enter", "tab"):
+            selected_value = items[overlay["selected"]][1]
+            kind = overlay["kind"]
+            self.overlay = None
+            if kind == "sessions":
+                self._resume_session(selected_value)
+            elif kind == "tree":
+                self._tree_jump(selected_value)
+                self._apply_overlay(kind, selected_value)
+        elif key == "escape":
+            self.overlay = None
+
+    def _session_candidates(self) -> List[Tuple[str, str]]:
+        from ..coding_agent.session_manager import get_default_session_dir
+
+        directory = get_default_session_dir(self.session.session_manager.get_cwd())
+        try:
+            names = sorted(os.listdir(directory), reverse=True)
+        except OSError:
+            names = []
+        candidates = []
+        for name in names:
+            if not name.endswith(".jsonl"):
+                continue
+            path = os.path.join(directory, name)
+            candidates.append((self._session_label(path), path))
+        return candidates
+
+    def _session_label(self, path: str) -> str:
+        from ..coding_agent.session_manager import load_entries_from_file
+
+        cwd = None
+        name = None
+        timestamp = None
+        for entry in load_entries_from_file(path):
+            etype = entry.get("type")
+            if etype == "session":
+                cwd = entry.get("cwd")
+                timestamp = entry.get("timestamp")
+            elif etype == "session_info" and entry.get("name"):
+                name = entry.get("name")
+            if cwd and name:
+                break
+        base = os.path.basename(cwd) if cwd else "?"
+        stamp = str(timestamp or "")[:16].replace("T", " ")
+        return f"{name or base}  {stamp}"
+
+    def _resume_session(self, path: str):
+        from ..coding_agent.agent_session import create_agent_session
+        from ..coding_agent.session_manager import SessionManager
+
+        manager = SessionManager.open(path)
+        session = create_agent_session(
+            cwd=manager.get_cwd(),
+            session_manager=manager,
+            settings_manager=self.session.settings_manager,
+            model_runtime=self.session.model_runtime,
+            agent_dir=self.session.agent_dir,
+        )
+        session.subscribe(self._on_session_event)
+        self.session = session
+        self.streaming_message = None
+        self._refresh_transcript()
+        self._mark_dirty()
+
+    def _apply_overlay(self, kind: str, value):
+        if kind == "thinking":
+            self.session.agent.thinking_level = value
+            self.session.session_manager.append_thinking_level_change(value)
+            self.status_text = f"thinking: {value}"
+        elif kind == "settings":
+            self._settings_action(value[0])
+            self._open_overlay("settings")
+            return
+        elif kind == "trust":
+            from ..coding_agent.trust_manager import set_entries
+
+            cwd = self.session.session_manager.get_cwd()
+            set_entries([(os.path.realpath(cwd), value)])
+            self.status_text = (
+                f"Saved trust decision: {'trusted' if value else 'untrusted'}."
+                " Restart for this to take effect."
+            )
+        elif kind == "model":
+            self.session.agent.model = value
+            self.session.session_manager.append_model_change(value.provider, value.id)
+            self.status_text = f"model: {value.provider}/{value.id}"
+
+    def _settings_action(self, action: str):
+        sm = self.session.settings_manager
+        if action == "theme":
+            sm.set("theme", "light" if sm.get_theme() == "dark" else "dark")
+            self.theme = load_theme(sm.get_theme())
+            self.renderer.theme = self.theme
+            self._startup_lines = self._build_startup_lines()
+        elif action == "padding":
+            sm.set_editor_padding_x((sm.get_editor_padding_x() + 1) % 4)
+        elif action == "hwcursor":
+            sm.set_show_hardware_cursor(not sm.show_hardware_cursor())
+        elif action == "quiet":
+            sm.set("quietStartup", not sm.get("quietStartup", False))
+        elif action == "compaction":
+            sm.set_nested("compaction", "enabled", not sm.compaction_enabled())
+        self._mark_dirty()
+
+    def _cycle_thinking(self):
+        levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        current = self.session.get_thinking_level()
+        index = levels.index(current) if current in levels else levels.index("medium")
+        nxt = levels[(index + 1) % len(levels)]
+        self.session.agent.thinking_level = nxt
+        self.session.session_manager.append_thinking_level_change(nxt)
+        self.status_text = f"thinking: {nxt}"
+
+    def _render_overlay(self, width: int) -> List[str]:
+        overlay = self.overlay
+        if overlay is None:
+            return []
+        t = self.theme
+        items = overlay["items"]
+        if not items:
+            empty = {
+                "tree": " no entries in this session yet",
+                "sessions": " no other sessions found",
+            }.get(overlay["kind"], " no entries")
+            return [t.style(empty, fg="dim"), t.style(" escape closes", fg="dim")]
+        out = []
+        if overlay["kind"] == "tree":
+            out.append(t.style(f" tree ({self._tree_filter}) — f cycles, enter jumps", fg="dim"))
+        start = max(0, min(overlay["selected"] - 4, len(items) - 9))
+        for i in range(start, min(start + 9, len(items))):
+            label = items[i][0]
+            if i == overlay["selected"]:
+                out.append(t.style(" " + label.ljust(width - 2), bg="selectedBg"))
+            else:
+                out.append(t.style(" " + label, fg="text"))
+        return out
+
+    def _history_prev(self):
+        if not self.history:
+            return
+        if self.history_index is None:
+            self.history_index = len(self.history) - 1
+        elif self.history_index > 0:
+            self.history_index -= 1
+        self.editor.lines = [self.history[self.history_index]]
+        self.editor.row = 0
+        self.editor.col = len(self.editor.lines[0])
+
+    def _history_next(self):
+        if self.history_index is None:
+            return
+        if self.history_index < len(self.history) - 1:
+            self.history_index += 1
+            self.editor.lines = [self.history[self.history_index]]
+            self.editor.row = 0
+            self.editor.col = len(self.editor.lines[0])
+        else:
+            self.history_index = None
+            self.editor.clear()
+
+    # -- slash commands
+
+    def _handle_command(self, text: str) -> bool:
+        """Returns True if the text was a command (handled), False otherwise."""
+        if not text.startswith("/"):
+            return False
+        parts = text[1:].split(maxsplit=1)
+        cmd = "/" + parts[0] if parts else "/"
+        arg = parts[1] if len(parts) > 1 else ""
+        t = self.theme
+        if cmd in ("/quit", "/exit", "/q"):
+            self.should_exit = True
+        elif cmd == "/help":
+            self._show_help()
+        elif cmd == "/new":
+            self._new_session()
+        elif cmd == "/clear":
+            self.transcript = []
+            self._view_start = None
+        elif cmd == "/thinking":
+            if arg and arg in ("off", "minimal", "low", "medium", "high", "xhigh", "max"):
+                self.session.agent.thinking_level = arg
+                self.status_text = f"thinking: {arg}"
+            elif not arg:
+                self._open_overlay("thinking")
+            else:
+                self.status_text = "usage: /thinking <off|minimal|low|medium|high|xhigh|max>"
+        elif cmd == "/settings":
+            self._open_overlay("settings")
+        elif cmd == "/trust":
+            self._open_overlay("trust")
+        elif cmd == "/model":
+            self._open_overlay("model")
+        elif cmd == "/name":
+            if arg:
+                self.session.session_manager.append_session_info(arg)
+                self.status_text = f"session name: {arg}"
+            else:
+                self.status_text = "usage: /name <name>"
+        elif cmd == "/session":
+            self._show_session_info()
+        elif cmd == "/compact":
+            self._compact()
+        elif cmd == "/tree":
+            self._open_overlay("tree")
+        elif cmd == "/resume":
+            self._overlay_filter = ""
+            self._open_overlay("sessions")
+        else:
+            self.status_text = f"unknown command: {cmd} (try /help)"
+        self._mark_dirty()
+        return True
+
+    def _footer_model(self) -> str:
+        model = self.session.agent.model
+        if model is None:
+            return "no model"
+        provider = getattr(model, "provider", None)
+        mid = getattr(model, "id", None)
+        return f"{provider}/{mid}" if provider and mid else str(mid)
+
+    def _show_help(self):
+        lines = ["Commands:"]
+        for name, desc in BUILTIN_COMMANDS.items():
+            lines.append(f"  {name:<12} {desc}")
+        lines.append("")
+        lines.append("Enter sends · Ctrl+J or Alt+Enter newline · Ctrl+C interrupt · Ctrl+D quit")
+        self.transcript = [self.theme.style(line, fg="text") for line in lines]
+        self._view_start = None
+        self._mark_dirty()
+
+    def _show_session_info(self):
+        sm = self.session.session_manager
+        info = [
+            f"Session: {sm.get_session_id()}",
+            f"File: {sm.get_session_file() or '(in memory)'}",
+            f"Cwd: {self.session.cwd}",
+            f"Entries: {sm.get_entry_count()}",
+            f"Messages: {len(self.session.messages)}",
+            f"Model: {self._footer_model()}",
+            f"Thinking: {self.session.get_thinking_level()}",
+        ]
+        self.transcript = [self.theme.style(line, fg="text") for line in info]
+        self._view_start = None
+        self._mark_dirty()
+
+    def _new_session(self):
+        from ..coding_agent.session_manager import SessionManager
+
+        self.session.session_manager.new_session()
+        self.session.agent.messages = []
+        self.transcript = []
+        self._view_start = None
+        self.status_text = "new session"
+        self._mark_dirty()
+
+    # -- main loop
+
+    def run(self, initial_message: Optional[str] = None):
+        self.terminal.setup()
+        self.terminal.enter_alt_screen()
+        # OSC window title, like the original's updateTerminalTitle.
+        self.terminal.write(f"\x1b]0;τ - {os.path.basename(self.session.cwd)}\x07")
+        # Ask the terminal for its text-area pixel size so images can be scaled
+        # to cells; the reply arrives as input and is consumed in the loop.
+        self.terminal.write("\x1b[14t")
+        try:
+            self._refresh_transcript()
+            if initial_message:
+                self._submit_initial(initial_message)
+            self._loop()
+        finally:
+            self.terminal.exit_alt_screen()
+            self.terminal.teardown()
+            for wake_fd in (self._wake_r, self._wake_w):
+                try:
+                    os.close(wake_fd)
+                except OSError:
+                    pass
+
+    def _submit_initial(self, text: str):
+        self.history.append(text)
+        self._worker = threading.Thread(target=self._run_worker, args=(text,), daemon=True)
+        self._worker.start()
+
+    def _loop(self):
+        first = True
+        while not self.should_exit:
+            if first or self._dirty.is_set():
+                self._dirty.clear()
+                try:
+                    self._render()
+                except Exception:
+                    import traceback
+
+                    traceback.print_exc(file=sys.stderr)
+            first = False
+            # The wake pipe interrupts the wait as soon as an event marks dirty,
+            # so streaming updates render per event instead of per poll window.
+            readable, _, _ = select.select([sys.stdin, self._wake_r], [], [], 0.5)
+            if self._wake_r in readable:
+                try:
+                    os.read(self._wake_r, 4096)
+                except OSError:
+                    pass
+            if self._dirty.is_set():
+                continue
+            if sys.stdin in readable:
+                try:
+                    data = os.read(sys.stdin.fileno(), 4096)
+                except OSError:
+                    break
+                if not data:
+                    break
+                reply = re.search(rb"\x1b\[4;(\d+);(\d+)t", data)
+                if reply:
+                    height_px, width_px = int(reply.group(1)), int(reply.group(2))
+                    rows, cols = self.terminal.rows, self.terminal.cols
+                    if rows and cols and width_px >= cols * 3 and height_px >= rows * 5:
+                        self.renderer.cell_size = (width_px / cols, height_px / rows)
+                    data = re.sub(rb"\x1b\[4;\d+;\d+t", b"", data)
+                    if not data:
+                        continue
+                self.parser.feed(data.decode("utf-8", errors="replace"))
+                while True:
+                    key_event = self.parser.next_key()
+                    if key_event is None:
+                        if self.parser.buffer == "\x1b":
+                            # A lone Escape with nothing following it in this read is
+                            # the interrupt key (terminals send sequences in one write).
+                            self.parser.buffer = ""
+                            self._handle_key("escape", {})
+                        break
+                    key, info = key_event
+                    self._handle_key(key, info)
+            # If the editor has a pending command on submit, handle it.
+        # Drain a moment for the worker.
+        if self._worker and self._running_flag:
+            self._worker.join(timeout=5)
+
+
+def _now() -> int:
+    import time
+
+    return int(time.time() * 1000)
