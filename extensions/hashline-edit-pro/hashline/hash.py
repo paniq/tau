@@ -74,8 +74,7 @@ def line_hashes(content: str, path: Optional[str] = None, previous=None, store=N
         store if store is not None else _hash_store.load_hash_store(),
         path,
         content,
-        persist=persist,
-        previous=previous,
+        options={"persist": persist, "previous": previous},
     )
 
 
