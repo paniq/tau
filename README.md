@@ -68,9 +68,13 @@ State lives in `~/.tau/agent/`: `models.json` (provider registry), `settings.jso
 - **MCP** — stdio and streamable-HTTP servers from `mcp.json` connect in the background and
   their tools register as `mcp__<server>__<tool>`; servers offering resources also get the
   `list_mcp_resources` / `list_mcp_resource_templates` / `read_mcp_resource` tools.
+  Server tools follow the node build's exposures: `direct` tools are declared to the model
+  immediately, while `codemode` and `deferred` tools stay undeclared and are found with the
+  `tool_search` tool (BM25 ranking), which activates the matches for the next model call.
   `/mcp` shows server status. Not ported: OAuth sign-in for HTTP servers (a 401 fails the
   server with a message), the experimental stateless protocol revision, and server
-  registration from extensions.
+  registration from extensions. There is no codemode script runner, so `tool_search` is the
+  only way to reach non-direct tools.
 - **Not implemented** — RPC mode / TypeScript SDK, prompt templates, login
   dialogs, version check / self-update, session sharing.
 

@@ -87,11 +87,13 @@ class AgentSession:
 
         self.skills = list(skills or [])
         self.mcp = None
+        self._extra_prompt_sections: dict = {}
         # Seed the transcript from the session.
         self._context_files = load_project_context_files(cwd, self.agent_dir)
         self._append_system_prompt = _load_append_system_prompt(cwd, self.agent_dir, append_system_prompt)
         self._custom_system_prompt = custom_system_prompt
         agent.subscribe(self._handle_agent_event)
+        self._install_next_turn_refresh()
 
     # -- tool registry
 
@@ -134,6 +136,32 @@ class AgentSession:
         self.agent.tools = tools
         self._rebuild_system_prompt([tool.name for tool in tools])
 
+    def _install_next_turn_refresh(self):
+        """Port of the node build's next-turn refresh: before each assistant response, pick up
+        changes made since the run started — tools activated by tool_search, MCP servers that
+        connected late, system prompt section changes."""
+        from ..agent_core.agent_loop import AgentContext
+
+        def prepare_next_turn_with_context(turn, signal):
+            context = turn.get("context")
+            self._rebuild_system_prompt(self.get_active_tool_names())
+            update = self._prepare_prompt_and_tool_loadout(
+                context.messages if context is not None else None
+            )
+            return {
+                "context": AgentContext(
+                    messages=list(context.messages),
+                    tools=list(self.agent.tools),
+                )
+                if context is not None
+                else None,
+                "messages": [update] if update else [],
+                "model": self.agent.model,
+                "thinkingLevel": self.agent.thinking_level,
+            }
+
+        self.agent.prepare_next_turn_with_context = prepare_next_turn_with_context
+
     def _make_ctx(self) -> dict:
         return {
             "cwd": self.cwd,
@@ -162,6 +190,7 @@ class AgentSession:
                 "hiddenTools": [],
                 "toolSnippets": tool_snippets,
                 "toolGuidelines": dict(self._tool_prompt_guidelines),
+                "sections": dict(self._extra_prompt_sections),
             }
         )
 

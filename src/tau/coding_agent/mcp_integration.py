@@ -7,11 +7,11 @@ tools, and tool calls reconnect lazily when a connection dropped. Tools are regi
 
 Divergences from the node build (documented):
 - OAuth sign-in for HTTP servers is not ported; a 401 fails the server with a clear message.
-- The port has no codemode or tool_search tool, so every exposure except `hidden` declares
-  its tools to the model directly (the node default `codemode` would leave tools
-  unreachable here). `toolExposure: "hidden"` still removes single tools.
-- The `mcp_servers` system prompt section is omitted: it only lists servers whose tools are
-  not declared, and in this port unreachable tools cannot be used at all.
+- Exposure follows the node build: `direct` tools are declared immediately, `codemode` and
+  `deferred` tools are registered but not declared, and `tool_search` ranks them and
+  activates the matches (the port has no codemode scripts, so tool_search is the only way
+  to reach them). `toolExposure: "hidden"` removes single tools.
+- The `mcp_servers` system prompt section lists the servers whose tools are not declared.
 """
 
 from __future__ import annotations
@@ -32,14 +32,24 @@ from ..mcp import (
     is_mcp_input_schema_declarable,
     limit_mcp_content,
     mcp_namespace,
+    mcp_server_summary,
     normalize_mcp_input_schema,
     to_mcp_model_content,
     validate_mcp_server_config,
 )
+from ..mcp.config import get_mcp_tool_exposure
 from ..mcp.model_content import save_to_temp_file
 from ..mcp.transports.streamable_http import McpAuthRequiredError, McpHttpError
 from .config import CONFIG_DIR_NAME, VERSION, get_agent_dir
 from .config_values import resolve_config_value_or_throw
+from .tool_search import (
+    TOOL_SEARCH_PROMPT_SNIPPET,
+    TOOL_SEARCH_TOOL_NAME,
+    create_tool_search_tool,
+    rank_documents,
+    render_servers_section,
+    tool_search_text,
+)
 
 DEFAULT_TIMEOUT_SECONDS = 60
 STDERR_TAIL_CHARS = 2_000
@@ -653,8 +663,9 @@ def create_resource_tools(servers_fn) -> list:
 
 class McpManager:
     """Connects the servers from `mcp.json` when a session starts and keeps their tools
-    registered. Exposure: the port has no codemode or tool_search, so every exposure except
-    `hidden` declares its tools to the model like built-in tools."""
+    registered. `direct` tools are declared to the model on registration; `codemode` and
+    `deferred` tools stay registered but undeclared, reachable through `tool_search`,
+    which activates the matches."""
 
     def __init__(self, session, agent_dir: str, cwd: str, project_trusted: bool,
                  allow_tools: bool = True, notify=None):
@@ -667,7 +678,11 @@ class McpManager:
         self.config_errors: list = []
         self._tool_owners: dict = {}
         self._server_tools: dict = {}
+        self._server_searchable: dict = {}
         self._definitions: dict = {}
+        self._searchable: dict = {}
+        self._resource_tools_registered = False
+        self._resource_tools_exposure = None
         self._resource_tools_registered = False
         self._waited_for_startup = False
         self._closed = False
@@ -681,7 +696,9 @@ class McpManager:
         for state in self.servers:
             if self._is_enabled(state):
                 threading.Thread(target=self._start_connection, args=(state,), daemon=True).start()
-
+        # Discovery is activated from the config, before servers connect, like the node build.
+        self._ensure_tool_search()
+        self._update_prompt_section()
     # -- state
 
     @staticmethod
@@ -692,14 +709,15 @@ class McpManager:
         return next((state for state in self.servers if state.entry.name == name), None)
 
     def wait_for_startup(self, timeout_ms: int = DEFAULT_STARTUP_WAIT_MS):
-        """The first prompt waits for servers whose tools are declared, so they are declared in
-        its first request, but not indefinitely."""
+        """The first prompt waits for servers with `direct` tools, so they are declared in its
+        first request, but not indefinitely. Servers whose tools are searched instead do not
+        hold up the prompt."""
         if self._waited_for_startup or self._closed:
             return
         self._waited_for_startup = True
         deadline = time.monotonic() + timeout_ms / 1000
         for state in list(self.servers):
-            if not self._is_enabled(state):
+            if not self._is_enabled(state) or "direct" not in self._configured_exposures(state):
                 continue
             while state.ready is not None and not state.ready.is_set():
                 remaining = deadline - time.monotonic()
@@ -707,7 +725,6 @@ class McpManager:
                     self._notify("MCP servers are still connecting; their tools become available once connected.")
                     return
                 state.ready.wait(min(remaining, 0.2))
-
     def format_status(self) -> str:
         """Port of the `/mcp` plain status output."""
         from .config import get_agent_dir
@@ -763,7 +780,12 @@ class McpManager:
     # -- tool registration
 
     def _exposure_of(self, state) -> str:
-        return state.entry.config.get("exposure") or "direct"
+        return state.entry.config.get("exposure") or "codemode"
+
+    def _configured_exposures(self, state) -> set:
+        exposures = {self._exposure_of(state)}
+        exposures.update((state.entry.config.get("toolExposure") or {}).values())
+        return exposures
 
     def _register_server_tools(self, connection: McpServerConnection):
         server = connection.name
@@ -772,7 +794,7 @@ class McpManager:
             return
         current: set = set()
         # Like Codex, all tools whose names sanitize to the same name get the hash suffix, so
-        # which one keeps the plain name does not depend on the list order.
+        # which one would keep the plain name does not depend on the order of the list.
         plain = []
         seen = set()
         for tool in connection.tools:
@@ -802,19 +824,24 @@ class McpManager:
             for candidate in self.servers
         )
 
+        # A tool list refresh replaces the server's previous entries.
+        with self._lock:
+            for old_name in self._server_searchable.get(server, ()):
+                self._searchable.pop(old_name, None)
+        to_activate: list = []
         with self._lock:
             for tool in connection.tools:
                 tool_name = tool["name"]
-                exposure = _get_tool_exposure(state.entry.config, tool_name)
+                exposure = get_mcp_tool_exposure(state.entry.config, tool_name)
                 name = assign_name(tool_name, f"{server}\0{tool_name}")
                 if exposure == "hidden":
                     continue
-                if not is_mcp_input_schema_declarable(tool.get("inputSchema") or {}) and exposure == "direct":
-                    # Declared, an unrepresentable parameter name would make every request fail;
-                    # the port has no codemode to fall back to, so the tool stays unreachable.
+                input_schema = tool.get("inputSchema") or {}
+                if exposure == "direct" and not is_mcp_input_schema_declarable(input_schema):
+                    # Declared, an unrepresentable parameter name would make every request
+                    # fail, and tool_search refuses to load it either; it stays unreachable.
                     self._notify(
-                        f"{server}: {tool_name} only reachable from codemode (parameter names providers reject); "
-                        "codemode is not available in this build",
+                        f"{server}: {tool_name} is not declared (parameter names providers reject)",
                         "warning",
                     )
                     continue
@@ -823,12 +850,82 @@ class McpManager:
                 )
                 self._definitions[name] = definition
                 self.session.register_tool(definition)
-            self._server_tools[server] = current
+                if exposure == "direct":
+                    to_activate.append(name)
+                else:
+                    summary = mcp_server_summary(
+                        state.entry.config.get("description"), connection.instructions
+                    )
+                    namespace_text = " ".join(
+                        part for part in (mcp_namespace(server), summary, connection.instructions or "") if part
+                    )
+                    self._searchable[name] = {
+                        "definition": definition,
+                        "description": definition.description,
+                        "inputSchema": input_schema,
+                        "namespace_text": namespace_text,
+                    }
+            previous_searchable = self._server_searchable.get(server, set())
+            self._server_searchable[server] = {
+                name for name in current if name in self._searchable
+            }
+            stale = previous_searchable - self._server_searchable[server]
+            for name in stale:
+                self._searchable.pop(name, None)
+        if to_activate and self.allow_tools:
+            self.session.set_active_tools_by_name([*self.session.get_active_tool_names(), *to_activate])
+        self._ensure_tool_search()
         self._sync_resource_tools()
-        self._activate_new_tools()
+        self._update_prompt_section()
+
+    def _ensure_tool_search(self):
+        """Register and activate `tool_search` once any enabled server has tools that are
+        not declared, like the node build's ensureDiscoveryActive."""
+        with self._lock:
+            if TOOL_SEARCH_TOOL_NAME in self._definitions:
+                return
+            needed = any(
+                self._is_enabled(state) and bool({"codemode", "deferred"} & self._configured_exposures(state))
+                for state in self.servers
+            )
+            if not needed:
+                return
+            definition = create_tool_search_tool(self._search_and_load)
+            self._definitions[TOOL_SEARCH_TOOL_NAME] = definition
+        self.session.register_tool(definition, snippet=TOOL_SEARCH_PROMPT_SNIPPET)
+        if self.allow_tools:
+            active = self.session.get_active_tool_names()
+            if TOOL_SEARCH_TOOL_NAME not in active:
+                self.session.set_active_tools_by_name([*active, TOOL_SEARCH_TOOL_NAME])
+
+    def _search_and_load(self, query: str, limit: int) -> list:
+        """Rank the searchable tools that are not active yet and activate the matches, so the
+        next model call declares them (port of tool-search's searchAndLoad)."""
+        active = set(self.session.get_active_tool_names())
+        with self._lock:
+            searchable = dict(self._searchable)
+        documents = []
+        for name, info in searchable.items():
+            if name in active:
+                continue
+            # A tool with parameter names providers reject could not be declared anyway.
+            if not is_mcp_input_schema_declarable(info["inputSchema"]):
+                continue
+            documents.append(
+                {
+                    "name": name,
+                    "text": tool_search_text({"description": info["description"], "inputSchema": info["inputSchema"]}),
+                    "namespace_text": info["namespace_text"],
+                }
+            )
+        matches = rank_documents(query, documents, limit)
+        if matches:
+            self.session.set_active_tools_by_name([*self.session.get_active_tool_names(), *matches])
+        return [{"name": name, "description": searchable[name]["description"]} for name in matches]
 
     def _sync_resource_tools(self):
-        """Register the resource tools when any enabled server offers resources."""
+        """Register the resource tools with the widest exposure of the servers they reach,
+        like the node build's syncResourceTools."""
         servers_with_resources = [
             state
             for state in self.servers
@@ -838,26 +935,58 @@ class McpManager:
             and self._exposure_of(state) != "hidden"
         ]
         with self._lock:
-            if servers_with_resources and not self._resource_tools_registered:
-                self._resource_tools_registered = True
-                for definition in create_resource_tools(
-                    lambda: [state.connection for state in servers_with_resources if state.connection]
-                ):
-                    self._definitions[definition.name] = definition
-                    self.session.register_tool(definition)
+            if not servers_with_resources:
+                return
+            exposures = {self._exposure_of(state) for state in servers_with_resources}
+            exposure = next(
+                (candidate for candidate in ("direct", "codemode", "deferred") if candidate in exposures),
+                "hidden",
+            )
+            if self._resource_tools_registered and self._resource_tools_exposure == exposure:
+                return
+            if self._resource_tools_registered:
+                for name in RESOURCE_TOOL_NAMES:
+                    self._searchable.pop(name, None)
+                    self._definitions.pop(name, None)
+            self._resource_tools_registered = True
+            self._resource_tools_exposure = exposure
+            definitions = create_resource_tools(
+                lambda: [state.connection for state in servers_with_resources if state.connection]
+            )
+            for definition in definitions:
+                self._definitions[definition.name] = definition
+                self.session.register_tool(definition)
+                if exposure != "direct":
+                    self._searchable[definition.name] = {
+                        "definition": definition,
+                        "description": definition.description,
+                        "inputSchema": definition.parameters,
+                        "namespace_text": "",
+                    }
+        if exposure == "direct" and self.allow_tools:
+            active = self.session.get_active_tool_names()
+            names = [definition.name for definition in definitions if definition.name not in active]
+            if names:
+                self.session.set_active_tools_by_name([*active, *names])
 
-    def _activate_new_tools(self):
-        """Add newly registered tools to the active set, like the node build activates direct
-        tools on registration."""
-        if not self.allow_tools:
-            return
-        with self._lock:
-            names = [definition.name for definition in self._definitions.values()]
-        current = set(self.session.get_active_tool_names())
-        added = [name for name in names if name not in current]
-        if added:
-            self.session.set_active_tools_by_name([*self.session.get_active_tool_names(), *added])
-
+    def _update_prompt_section(self):
+        """The `mcp_servers` section lists the enabled servers whose tools are not declared,
+        so the model knows they exist and can find them with tool_search."""
+        listings = []
+        for state in self.servers:
+            if not self._is_enabled(state):
+                continue
+            if not ({"codemode", "deferred"} & self._configured_exposures(state)):
+                continue
+            instructions = state.connection.instructions if state.connection else None
+            summary = mcp_server_summary(state.entry.config.get("description"), instructions)
+            listings.append({"name": state.entry.name, "summary": summary})
+        section = render_servers_section(listings)
+        if section:
+            self.session._extra_prompt_sections["mcp_servers"] = section
+        else:
+            self.session._extra_prompt_sections.pop("mcp_servers", None)
+        self.session._rebuild_system_prompt(self.session.get_active_tool_names())
     def close(self):
         self._closed = True
         for state in self.servers:
@@ -872,12 +1001,3 @@ class _ServerState:
         self.ready = threading.Event()
 
 
-def _get_tool_exposure(config: dict, tool_name: str) -> str:
-    from ..mcp.config import get_mcp_tool_exposure
-
-    exposure = get_mcp_tool_exposure(config, tool_name)
-    if exposure in ("codemode", "deferred"):
-        # No codemode or tool_search in this build: treat them as direct so the tools work,
-        # and say so once per server via the startup report.
-        return "direct"
-    return exposure
