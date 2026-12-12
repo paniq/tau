@@ -27,7 +27,6 @@ DEFAULT_CONFIG = {
     "anchorGrepEnabled": True,
     "copyMoveEnabled": True,
     "replaceMatchEnabled": True,
-    "outlineEnabled": False,
     "autoReadAll": "off",
     "autoReadAllRequireGit": True,
     "autoReadAllIgnore": [],
@@ -154,7 +153,6 @@ def _parse_config(content: str) -> dict:
         "anchorGrepEnabled": _bool_or(parsed.get("anchorGrepEnabled"), DEFAULT_CONFIG["anchorGrepEnabled"]),
         "copyMoveEnabled": _bool_or(parsed.get("copyMoveEnabled"), DEFAULT_CONFIG["copyMoveEnabled"]),
         "replaceMatchEnabled": _bool_or(parsed.get("replaceMatchEnabled"), DEFAULT_CONFIG["replaceMatchEnabled"]),
-        "outlineEnabled": _bool_or(parsed.get("outlineEnabled"), DEFAULT_CONFIG["outlineEnabled"]),
         "autoReadAll": _parse_auto_read_all_mode(auto_read_all),
         "autoReadAllRequireGit": _parse_auto_read_all_require_git(parsed.get("autoReadAllRequireGit"), auto_read_all),
         "requirePath": _bool_or(parsed.get("requirePath"), DEFAULT_CONFIG["requirePath"]),
@@ -216,7 +214,6 @@ _TOGGLE_KEYS = (
     "anchorGrepEnabled",
     "copyMoveEnabled",
     "replaceMatchEnabled",
-    "outlineEnabled",
     "requirePath",
     "strictInput",
 )
@@ -248,10 +245,6 @@ def toggle_copy_move():
 
 def toggle_replace_match():
     return _toggle_flag("replaceMatchEnabled")
-
-
-def toggle_outline():
-    return _toggle_flag("outlineEnabled")
 
 
 def toggle_require_path():

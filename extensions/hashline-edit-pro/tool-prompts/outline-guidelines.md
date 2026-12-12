@@ -1,2 +1,0 @@
-- `outline`: before you `read` a large or unfamiliar file or module, outline it and read only the spans you need.
-- `outline`: a span starts at the declaration line; read the lines above it before you delete or move a symbol, so its decorators go with it.

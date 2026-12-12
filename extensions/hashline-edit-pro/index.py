@@ -120,7 +120,6 @@ def _config_enables_tool(tool, config):
     return edit_tool_enabled(tool, {
         "replaceMatchEnabled": config.get("replaceMatchEnabled") is not False,
         "copyMoveEnabled": config.get("copyMoveEnabled") is not False,
-        "outlineEnabled": config.get("outlineEnabled") is True,
     })
 
 

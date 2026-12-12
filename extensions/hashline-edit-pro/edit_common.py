@@ -29,14 +29,11 @@ DEFAULT_EDIT_FLAGS = {
     "autoReadAllOutline": False,
     "replaceMatchEnabled": True,
     "copyMoveEnabled": True,
-    "outlineEnabled": False,
     "codemode": False,
 }
 
 
 def edit_tool_enabled(tool: str, flags: dict) -> bool:
-    if tool == "outline":
-        return flags.get("outlineEnabled", False)
     if tool == "replace_match":
         return flags.get("replaceMatchEnabled", True)
     if tool in ("copy", "move"):
@@ -54,7 +51,6 @@ def current_edit_flags(codemode: bool = False) -> dict:
         "autoReadAllOutline": (config.get("autoReadAll") or "off") == "outline",
         "replaceMatchEnabled": config.get("replaceMatchEnabled") is not False,
         "copyMoveEnabled": config.get("copyMoveEnabled") is not False,
-        "outlineEnabled": config.get("outlineEnabled") is True,
         "codemode": codemode,
     }
 

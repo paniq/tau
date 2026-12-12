@@ -12,7 +12,6 @@ import re
 
 ANCHOR_TOOL_NAMES = (
     "read",
-    "outline",
     "replace",
     "replace_match",
     "insert",

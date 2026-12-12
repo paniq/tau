@@ -5,7 +5,7 @@ plus vendor/name/pattern and custom ignore rules), reads text files within a byt
 and returns one injection message of ``=== path ===`` + ``anchor│content`` sections so the
 model can edit attached files without reading them first.
 
-The "outline" mode depends on the deferred ``outline`` tool, so it falls back to full mode.
+The "outline" auto-read-all mode depended on the now-canceled ``outline`` tool, so it falls back to full mode.
 The per-directory budget backlog is simplified to a single global budget.
 """
 
