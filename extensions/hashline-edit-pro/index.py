@@ -14,6 +14,7 @@ from .edit_common import current_edit_flags
 from .tools.read import reg_read
 from .tools.replace import reg_replace
 from .tools.replace_match import reg_replace_match
+from .tools.copy_move import reg_copy, reg_move
 from .tools.insert import reg_insert
 from .tools.undo import reg_undo, clear_undo
 from . import anchor_registry
@@ -43,7 +44,7 @@ def _auto_read_notice(path: str, cwd: str, mode: str):
 def activate(api):
     flags = current_edit_flags()
 
-    for register in (reg_read, reg_replace, reg_replace_match, reg_insert, reg_undo):
+    for register in (reg_read, reg_replace, reg_replace_match, reg_insert, reg_copy, reg_move, reg_undo):
         api.register_tool(register(api, flags))
 
     def on_session_start(event, ctx):

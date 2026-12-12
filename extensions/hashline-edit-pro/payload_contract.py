@@ -99,6 +99,20 @@ def build_replace_match_tool_schema(require_path: bool):
     return {"type": "object", "properties": props, "required": required, "additionalProperties": True}
 
 
+def build_transfer_tool_schema(require_path: bool):
+    props = {
+        "source_from": {"type": "string", "description": "5-char anchor of the FIRST line of the block to copy/move."},
+        "source_to": {"type": "string", "description": "5-char anchor of the LAST line of the block; same as source_from for a single line."},
+        "anchor": {"type": "string", "description": "5-char anchor of the destination line the block is placed next to."},
+        "direction": {"type": "string", "enum": ["before", "after"], "description": '"before" or "after" (the anchor is the destination line).'},
+    }
+    required = ["source_from", "source_to", "anchor", "direction"]
+    if require_path:
+        props = {"path": PATH_REQUIRED_SCHEMA, **props}
+        required = ["path", *required]
+    return {"type": "object", "properties": props, "required": required, "additionalProperties": True}
+
+
 # -- insert / transfer / replace_match request validation --------------------------
 
 INSERT_KS = {"path", "anchor", "direction", "text"}

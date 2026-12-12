@@ -249,6 +249,15 @@ def with_replace_match_prompts(base: dict, flags: dict) -> dict:
     }
 
 
+def with_transfer_prompts(base: dict, flags: dict, options=None) -> dict:
+    guidelines = [g["text"] for g in base.get("guidelines", [])]
+    return {
+        "description": base["description"],
+        "snippet": base["snippet"],
+        "guidelines": guidelines,
+    }
+
+
 def with_undo_prompts(base: dict, flags: dict) -> dict:
     guidelines = [g["text"] for g in base.get("guidelines", [])]
     return {
