@@ -402,15 +402,27 @@ class KeyParser:
             return ("right", {"modifiers": modifiers})
         if final == "D":
             return ("left", {"modifiers": modifiers})
+        if final == "^":
+            # ctrl+home / ctrl+end: the reference keys.ts maps \x1b[7^ and \x1b[8^.
+            if params.startswith("7"):
+                return ("home", {"modifiers": 4})
+            if params.startswith("8"):
+                return ("end", {"modifiers": 4})
         if final == "H":
             return ("home", {"modifiers": modifiers})
         if final == "F":
             return ("end", {"modifiers": modifiers})
         if final == "~":
+            tilde_mods = 0
+            if len(parts) >= 2:
+                try:
+                    tilde_mods = int(parts[1]) - 1
+                except ValueError:
+                    pass
             if params.startswith("1") or params.startswith("7"):
-                return ("home", {})
+                return ("home", {"modifiers": tilde_mods})
             if params.startswith("4") or params.startswith("8"):
-                return ("end", {})
+                return ("end", {"modifiers": tilde_mods})
             if params.startswith("3"):
                 return ("delete", {})
             if params.startswith("5"):
@@ -2439,7 +2451,17 @@ class InteractiveApp:
         elif key in ("home", "end"):
             mod = info.get("modifiers", 0)
             if mod == 4:
-                self.editor.doc_start() if key == "home" else self.editor.doc_end()
+                if key == "home":
+                    if self.editor.row == 0 and self.editor.col == 0:
+                        # Already at the start of the input: scroll the output to the top.
+                        self._view_start = 0
+                    else:
+                        self.editor.doc_start()
+                elif self.editor.row == len(self.editor.lines) - 1 and self.editor.col == len(self.editor.lines[-1]):
+                    # Already at the end of the input: scroll the output to the bottom.
+                    self._view_start = None
+                else:
+                    self.editor.doc_end()
             elif mod == 5:
                 if key == "home":
                     self.editor.doc_start(True)
@@ -3177,6 +3199,7 @@ class InteractiveApp:
             lines.append(f"  {name:<12} {desc}")
         lines.append("")
         lines.append("Enter sends · Ctrl+J or Alt+Enter newline · Ctrl+C interrupt · Ctrl+D quit")
+        lines.append("Ctrl+Home / Ctrl+End jump to the top / bottom of the output")
         self.transcript = [self.theme.style(line, fg="text") for line in lines]
         self._view_start = None
         self._mark_dirty()
