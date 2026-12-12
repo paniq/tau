@@ -197,6 +197,29 @@ def _kitty_transmit(image_id: int, b64: str) -> str:
         parts.append(f"\x1b_Ga=t,t=d,f=100,i={image_id},q=2,m={more};{piece}\x07")
     return "".join(parts)
 
+
+def _message_content_text(message: dict) -> str:
+    """Join the text blocks of a message (or custom_message) content."""
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    return "".join(
+        block.get("text", "") if isinstance(block, dict) else getattr(block, "text", "")
+        for block in content
+        if (block.get("type") if isinstance(block, dict) else getattr(block, "type", None)) == "text"
+    )
+
+
+# Theme token per session-tree row label, matching tree-selector.ts getEntryDisplayText.
+_TREE_ROLE_TOKENS = {
+    "user": "accent",
+    "assistant": "success",
+    "toolResult": "muted",
+    "bashExecution": "dim",
+}
+
 # Loader animation frames (port of tau-tui components/loader.ts DEFAULT_FRAMES).
 SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 
@@ -457,6 +480,13 @@ class Editor:
 
     def text(self) -> str:
         return "\n".join(self.lines)
+
+    def set_text(self, text: str) -> None:
+        self._mutate()
+        self.lines = text.split("\n") or [""]
+        self.row = len(self.lines) - 1
+        self.col = len(self.lines[self.row])
+        self.sel_anchor = None
 
     # -- undo/redo
 
@@ -2725,7 +2755,7 @@ class InteractiveApp:
 
     # -- session tree navigation
 
-    def _tree_items(self) -> List[Tuple[str, str, bool]]:
+    def _tree_items(self) -> List[Tuple[str, str, bool, List[Tuple[str, Optional[str]]]]]:
         from ..coding_agent.session_manager import build_session_projection
 
         sm = self.session.session_manager
@@ -2735,6 +2765,8 @@ class InteractiveApp:
         for idx, pe in enumerate(projection["entries"]):
             entry = pe["sourceEntry"]
             etype = entry.get("type")
+            # Each row is a list of (text, theme token) spans; token None keeps the default text color.
+            spans: List[Tuple[str, Optional[str]]] = [(f"{idx:>3} ", None)]
             if etype == "message":
                 message = entry.get("message") or {}
                 role = message.get("role")
@@ -2753,34 +2785,61 @@ class InteractiveApp:
                     if (b.get("type") if isinstance(b, dict) else getattr(b, "type", None)) == "text"
                 ]
                 snippet = " ".join(texts).strip().replace("\n", " ")[:60]
-                label = f"{role}: {snippet}"
+                if role == "system":
+                    spans.append(("[system]", "dim"))
+                else:
+                    spans.append((f"{role}: ", _TREE_ROLE_TOKENS.get(role, "dim")))
+                    spans.append((snippet, None))
             elif etype == "compaction":
                 if filt == "user":
                     continue
-                label = "compaction: " + (entry.get("summary") or "")[:60].replace("\n", " ")
+                summary = (entry.get("summary") or "")[:60].replace("\n", " ")
+                spans.append((f"compaction: {summary}", "borderAccent"))
             elif etype == "branch_summary":
                 if filt == "user":
                     continue
-                label = "branch summary: " + (entry.get("summary") or "")[:60].replace("\n", " ")
+                summary = (entry.get("summary") or "")[:60].replace("\n", " ")
+                spans.append((f"branch summary: {summary}", "warning"))
             else:
                 if filt in ("user", "no-tools"):
                     continue
-                label = etype
+                spans.append((etype, "dim"))
             if filt == "labeled" and not entry.get("label"):
                 continue
-            out.append((f"{idx:>3} {label}", entry.get("id"), False))
+            label = "".join(text for text, _ in spans)
+            out.append((label, entry.get("id"), False, spans))
         return out
 
     def _tree_jump(self, entry_id: str):
         from ..coding_agent.session_manager import build_session_projection
 
         sm = self.session.session_manager
-        sm.set_leaf(entry_id)
+        entry = sm.get_entry(entry_id) or {}
+        # A user or custom message leaves itself out of the context: the leaf moves to its
+        # parent and its text lands in the editor so it can be re-sent as a new branch.
+        new_leaf_id = entry_id
+        editor_text = None
+        if entry.get("type") == "message" and (entry.get("message") or {}).get("role") == "user":
+            new_leaf_id = entry.get("parentId")
+            editor_text = _message_content_text(entry.get("message") or {})
+        elif entry.get("type") == "custom_message":
+            new_leaf_id = entry.get("parentId")
+            editor_text = _message_content_text({"content": entry.get("content")})
+        if new_leaf_id not in sm.by_id:
+            self.overlay = None
+            self.status_text = "cannot navigate to this entry"
+            self._mark_dirty()
+            return
+        sm.set_leaf(new_leaf_id)
         projection = build_session_projection(sm.get_entries(), sm.get_leaf_id(), sm.by_id)
         self.session.agent.messages = projection["messages"]
         self.overlay = None
+        if editor_text and not self.editor.text().strip():
+            self.editor.set_text(editor_text)
+        self.status_text = "Navigated to selected point"
         self._refresh_transcript()
         self._mark_dirty()
+
 
     # -- compaction
 
@@ -3146,11 +3205,17 @@ class InteractiveApp:
             out.append(t.style(" enter selects · ctrl+s sets as default · esc closes", fg="dim"))
         start = max(0, min(overlay["selected"] - 4, len(items) - 9))
         for i in range(start, min(start + 9, len(items))):
-            label = items[i][0]
-            if i == overlay["selected"]:
-                out.append(t.style(" " + label.ljust(width - 2), bg="selectedBg"))
+            item = items[i]
+            spans = item[3] if len(item) > 3 else None
+            if spans is None:
+                row = t.style(item[0], fg="text")
             else:
-                out.append(t.style(" " + label, fg="text"))
+                row = "".join(t.fg(token, text) if token else text for text, token in spans)
+            if i == overlay["selected"]:
+                pad = " " * max(0, width - 1 - _visible_width(row))
+                out.append(t.style(" " + row + pad, bg="selectedBg"))
+            else:
+                out.append(" " + row)
         return out
 
     def _history_prev(self):
