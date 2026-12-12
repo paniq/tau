@@ -437,8 +437,23 @@ def note_batch_failure(member, error) -> None:
 
 
 def finalize_turn(tool_call_ids) -> None:
-    # Batch state is cleaned up when each batch finishes; nothing else to do here.
-    return None
+    """Drop batch plans for tool calls that completed this turn (node: finalizeTurn).
+
+    Batches are normally discarded when their last member commits (``_discard``); this is
+    the safety net for batches that were planned but never finished — e.g. a member errored
+    or was never called — so stale plan/state entries do not accumulate across turns.
+    """
+    with _lock:
+        keys = set()
+        for tid in tool_call_ids:
+            member = _plan.get(tid)
+            if member:
+                keys.add(member["batch_key"])
+        for key in keys:
+            state = _batches.pop(key, None)
+            if state:
+                for member_id in state["member_ids"]:
+                    _plan.pop(member_id, None)
 
 
 # -- batch member planners (build each member's HEdit against the shared base) -------
