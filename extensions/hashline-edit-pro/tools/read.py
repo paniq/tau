@@ -179,6 +179,25 @@ READ_SCHEMA = {
 }
 
 
+
+
+def _image_result(absolute_path: str, mime_type: str):
+    """Read an image as an attachment, matching the built-in read tool's image behavior."""
+    import base64
+
+    from tau.agent_core.agent_loop import AgentToolResult
+    from tau.ai.types import ImageContent, TextContent
+
+    with open(absolute_path, "rb") as f:
+        data = f.read()
+    note = f"Read image file [{mime_type}]"
+    return AgentToolResult(
+        content=[
+            TextContent(text=note),
+            ImageContent(data=base64.b64encode(data).decode("ascii"), mime_type=mime_type),
+        ],
+        details=None,
+    )
 def reg_read(api, flags=None):
     flags = flags or DEFAULT_EDIT_FLAGS
     prompted = with_read_prompts({"description": R_DESC, "snippet": R_SNIPPET, "guidelines": _read_guide()}, flags)
@@ -195,6 +214,8 @@ def reg_read(api, flags=None):
         abort_if(signal)
 
         file = load_file_kind_and_text(absolute_path, {"maxLines": MAX_HASH_LINES, "displayPath": raw_path})
+        if file["kind"] == "image":
+            return _image_result(absolute_path, file["mimeType"])
         if file["kind"] != "text":
             from ..validation import val_kind
 
