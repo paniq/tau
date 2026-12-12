@@ -198,7 +198,7 @@ def _kitty_transmit(image_id: int, b64: str) -> str:
     return "".join(parts)
 
 # Loader animation frames (port of tau-tui components/loader.ts DEFAULT_FRAMES).
-SPINNER_FRAMES = ["⠋", "⠙", "", "⠸", "⠼", "", "⠦", "⠧", "⠇", "⠏"]
+SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 
 _THINKING_DESCRIPTIONS = {
     "off": "No reasoning",
