@@ -1,0 +1,1 @@
+- `copy`: the same anchor in `source_from` and `source_to` copies one line.
