@@ -67,14 +67,14 @@ def line_hashes(content: str, path: Optional[str] = None, previous=None, store=N
     """
     if not path:
         return _line_hashes_pure(content)
-    from . import registry
+    from .. import anchor_registry
+    from .. import hash_store as _hash_store
 
-    return registry.allocate_file_anchors(
-        store if store is not None else registry.load_hash_store(),
+    return anchor_registry.allocate_file_anchors(
+        store if store is not None else _hash_store.load_hash_store(),
         path,
         content,
         persist=persist,
-        shadow=shadow,
         previous=previous,
     )
 
