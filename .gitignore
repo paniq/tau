@@ -3,3 +3,4 @@ __pycache__/
 .venv/
 reference/
 PLAN.md
+tools/extract_sources.py
