@@ -60,6 +60,7 @@ class ExtensionHost:
 
         self.session.subscribe(self._on_session_event)
         self.session.agent.after_tool_call = self._after_tool_call
+        self.session.agent.before_tool_call = self._before_tool_call
 
     # -- context ------------------------------------------------------------------
 
@@ -187,6 +188,24 @@ class ExtensionHost:
         if etype in self._FORWARDED_EVENTS and self.bus.handlers(etype):
             self.bus.emit(etype, event, self.make_context())
 
+
+    def _before_tool_call(self, payload: dict, signal):
+        """Bridge the blockable ``tool_call`` event through the loop's before_tool_call hook."""
+        if not self.bus.handlers("tool_call"):
+            return None
+        tool_call = payload["toolCall"]
+        tool_name = tool_call.name if not isinstance(tool_call, dict) else tool_call.get("name")
+        event = {
+            "type": "tool_call",
+            "toolName": tool_name,
+            "input": payload.get("args"),
+        }
+        ctx = self.make_context()
+        for handler in self.bus.handlers("tool_call"):
+            result = handler(event, ctx)
+            if result and result.get("block"):
+                return {"block": True, "reason": result.get("reason") or "Tool execution was blocked"}
+        return None
     def _after_tool_call(self, payload: dict, signal):
         """Bridge node's ``tool_result`` event through the loop's after_tool_call hook."""
         if not self.bus.handlers("tool_result"):

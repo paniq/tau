@@ -16,6 +16,7 @@ from .tools.replace import reg_replace
 from .tools.replace_match import reg_replace_match
 from .tools.copy_move import reg_copy, reg_move
 from .tools.grep import reg_grep
+from .write_hook import served_hash_echo_denial
 from .tools.insert import reg_insert
 from .tools.undo import reg_undo, clear_undo
 from . import anchor_registry
@@ -79,6 +80,24 @@ def activate(api):
 
     api.on("session_start", on_session_start)
     api.on("tool_result", on_tool_result)
+
+    def on_tool_call(event, ctx):
+        if event.get("toolName") != "write":
+            return
+        data = event.get("input") or {}
+        path = data.get("path")
+        content = data.get("content")
+        if not isinstance(path, str) or not isinstance(content, str):
+            return
+        cwd = ctx.get("cwd") if isinstance(ctx, dict) else getattr(ctx, "cwd", None)
+        try:
+            reason = served_hash_echo_denial(path, content, cwd)
+        except Exception:
+            return
+        if reason:
+            return {"block": True, "reason": reason}
+
+    api.on("tool_call", on_tool_call)
 
     def clear_anchors_handler(args, ctx):
         anchor_registry.clear_registry()
