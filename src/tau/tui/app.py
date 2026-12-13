@@ -79,6 +79,22 @@ def _caret_span(spans: List[Tuple[str, int]], col: int) -> int:
             index = position
     return index
 
+
+def _scroll_border(direction: str, hidden: int, width: int) -> str:
+    """A box border carrying how many lines are hidden past it, ported from the
+    reference's createScrollBorder."""
+    label = f" {direction} {hidden} more "
+    label_width = _visible_width(label)
+    if label_width + 2 <= width:
+        left = (width - label_width) // 2
+        return "─" * left + label + "─" * (width - left - label_width)
+    indicator = f"─── {direction} {hidden} more "
+    remaining = width - _visible_width(indicator)
+    if remaining >= 0:
+        return indicator + "─" * remaining
+    return _truncate_to_width(indicator, max(0, width - 3)) + "..."
+
+
 def _truncate_to_width(text: str, width: int) -> str:
     """Cut `text` to `width` visible characters, preserving ANSI escape sequences."""
     global _ESCAPE_RE
@@ -111,6 +127,7 @@ class Terminal:
         self.fd = sys.stdin.fileno()
         self.old_termios = None
         self._size = (80, 24)
+        self._cursor_visible = False
 
     def setup(self):
         self.old_termios = termios.tcgetattr(self.fd)
@@ -150,6 +167,13 @@ class Terminal:
 
     def write(self, data: str):
         os.write(sys.stdout.fileno(), data.encode("utf-8", errors="replace"))
+
+    def set_cursor_visible(self, visible: bool):
+        """Show or hide the hardware cursor; a no-op when it is already in that state."""
+        if visible == self._cursor_visible:
+            return
+        self._cursor_visible = visible
+        self.write(f"{CSI}?{'25h' if visible else '25l'}")
 
     def enter_alt_screen(self):
         # Mouse tracking like the original (tui-alt-screen: 1000+1006), so wheel
@@ -1957,6 +1981,8 @@ class InteractiveApp:
         self._active_tools: dict = {}
         self._last_transcript_refresh = 0.0
         self._transcript_stale = False
+        # First display row of the input box, once its content outgrows the box.
+        self._editor_scroll = 0
 
         self._git_branch: Optional[str] = None
         self._git_branch_checked = False
@@ -2491,6 +2517,7 @@ class InteractiveApp:
         cursor_row = transcript_height + len(pending_lines) + len(menu_lines) + caret_row + 1
         cursor_col = caret_col
         out.append(f"{CSI}{cursor_row + 1};{cursor_col + 1}H")
+        self.terminal.set_cursor_visible(self.session.settings_manager.show_hardware_cursor())
         self.terminal.write("".join(out))
 
     def _thinking_border_token(self) -> str:
@@ -2506,32 +2533,47 @@ class InteractiveApp:
             "max": "thinkingMax",
         }.get(level, "thinkingOff")
 
+    def _editor_padding_x(self, width: int) -> int:
+        """Horizontal padding for the box's content, clamped so both sides fit."""
+        wanted = self.session.settings_manager.get_editor_padding_x()
+        return max(0, min(wanted, (width - 1) // 2))
+
     def _render_editor(self, width: int) -> Tuple[List[str], int, int]:
         """The editor box, plus the caret's position among the box's own lines.
 
-        Long lines wrap at the box width, so the caret's row is not the editor's row:
-        the return value carries where the caret actually landed.
+        Long lines wrap, so the caret's row is not the editor's row; content taller than
+        the box scrolls, so the caret's row is not a row of the box either. The return
+        value carries where the caret landed among the rows that are actually drawn.
         """
         # The original editor is a bordered box with no prompt character; the border color
         # tracks the thinking level, and while the agent runs the top border embeds the
         # working status with its spinner (Loader frames at ~80ms).
         t = self.theme
         border_token = self._thinking_border_token()
-        border = t.style("─" * width, fg=border_token)
+        plain_border = t.style("─" * width, fg=border_token)
+        status_top = None
         if (self._running_flag or self._compacting) and width > 10:
             label = self._working_status_text()
             frame = SPINNER_FRAMES[int(time.time() / 0.08) % len(SPINNER_FRAMES)]
             text = f"{frame} {label}"
             pad = max(0, width - _visible_width(text) - 4)
-            top = t.style("── ", fg=border_token) + t.style(text, fg=border_token) + t.style(" " + "─" * pad, fg=border_token)
-        else:
-            top = border
+            status_top = (t.style("── ", fg=border_token) + t.style(text, fg=border_token)
+                          + t.style(" " + "─" * pad, fg=border_token))
+
         ed = self.editor
         sel = ed._sel_bounds() if ed.has_selection() else None
+        padding = self._editor_padding_x(width)
+        content_width = max(1, width - padding * 2)
+        # Without padding the caret needs a column of its own at the right edge; with
+        # padding it may overflow into it.
+        layout_width = max(1, content_width - (0 if padding else 1))
+        indent = " " * padding
+        draw_fake_cursor = not self.session.settings_manager.show_hardware_cursor()
+
         lines: List[str] = []
         caret_row, caret_col = 0, ed.col
         for i, line in enumerate(ed.lines):
-            spans = _split_wrappable_spans(line, _visible_width, max(1, width))
+            spans = _split_wrappable_spans(line, _visible_width, layout_width)
             row_base = len(lines)
             for start, (text, span_start) in enumerate(spans):
                 end = span_start + len(text)
@@ -2545,11 +2587,26 @@ class InteractiveApp:
                 if i == ed.row and start == _caret_span(spans, ed.col):
                     # Fake cursor: reverse-video the character under the caret (the original
                     # resolves its cursor marker to reverse video; an empty cell reads as a
-                    # white block). The hardware cursor stays hidden.
-                    text = _cursor_styled(text, ed.col - span_start)
-                    caret_row, caret_col = row_base + start, ed.col - span_start
-                lines.append(text)
-        return [top, *lines, border], caret_row, caret_col
+                    # white block).
+                    if draw_fake_cursor:
+                        text = _cursor_styled(text, ed.col - span_start)
+                    caret_row, caret_col = row_base + start, padding + ed.col - span_start
+                lines.append(indent + text)
+
+        max_visible = max(5, self.terminal.rows * 3 // 10)
+        if caret_row < self._editor_scroll:
+            self._editor_scroll = caret_row
+        elif caret_row >= self._editor_scroll + max_visible:
+            self._editor_scroll = caret_row - max_visible + 1
+        self._editor_scroll = max(0, min(self._editor_scroll, max(0, len(lines) - max_visible)))
+        visible = lines[self._editor_scroll : self._editor_scroll + max_visible]
+        hidden_below = len(lines) - (self._editor_scroll + len(visible))
+
+        top = plain_border if status_top is None else status_top
+        if self._editor_scroll > 0:
+            top = t.style(_scroll_border("↑", self._editor_scroll, width), fg=border_token)
+        bottom = (_scroll_border("↓", hidden_below, width) if hidden_below else "─" * width)
+        return [top, *visible, t.style(bottom, fg=border_token)], caret_row - self._editor_scroll, caret_col
 
     def _working_status_text(self) -> str:
         # What the spinner is waiting for right now: a tool run, the request upload,
