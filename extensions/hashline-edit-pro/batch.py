@@ -49,8 +49,7 @@ from .fs_write import write_atomic, resolve_in_cwd
 from .replace_diff import gen_diff, spans_from_hashes
 from .served import serve_rows, served_hashes_from_diff
 from . import anchor_registry
-from . import hash_store
-
+from . import hash_store, pre_edit_snapshot
 BATCHABLE_CALLS = {"replace", "insert", "replace_match", "copy", "move"}
 MAX_TRACKED_BATCHES = 256
 
@@ -86,6 +85,7 @@ def reset_batch_state_for_tests() -> None:
         _batches.clear()
         global _next_key
         _next_key = 1
+        pre_edit_snapshot.clear_pre_edit_snapshots()
 
 
 def _normalize_edit_args(name: str, args):
@@ -134,6 +134,7 @@ def _resolve_call_target(normalized, cwd: str):
 def plan_assistant_message(message, cwd: str) -> None:
     if _field(message, "role") != "assistant":
         return
+    pre_edit_snapshot.clear_pre_edit_snapshots()
     content = _field(message, "content")
     if not isinstance(content, list):
         return
@@ -467,6 +468,7 @@ def finalize_turn(tool_call_ids) -> None:
             if state:
                 for member_id in state["member_ids"]:
                     _plan.pop(member_id, None)
+    pre_edit_snapshot.clear_pre_edit_snapshots()
 
 
 # -- batch member planners (build each member's HEdit against the shared base) -------

@@ -17,7 +17,7 @@ from ..prompts import load_p, load_guidelines
 from ..edit_common import DEFAULT_EDIT_FLAGS, queued_edit, resolve_edit_target
 from ..payload_contract import assert_transfer_req, norm_req, build_transfer_tool_schema
 from .. import anchor_registry
-from .. import hash_store
+from .. import hash_store, pre_edit_snapshot
 from .replace import exec_pipeline, commit_edit
 
 R_DESC = load_p("../tool-prompts/copy.md")
@@ -172,8 +172,20 @@ def _run(kind, refs, source_path, dest_path, cwd, signal, absolute, resolved, wa
             verb=verb, noop_noun=noop_noun,
         )
 
-    # Cross-file.
-    source_preload = read_norm_file(source_path, cwd, {"signal": signal, "maxLines": MAX_HASH_LINES, "store": store})
+    # Cross-file. A copy may reuse the source's pre-edit snapshot as its
+    # preload when every anchor the model sent is present in the snapshot
+    # (port of prepareCrossTransfer's snapshotPreload).
+    source_preload = None
+    if kind == "copy":
+        candidate = pre_edit_snapshot.pre_edit_snapshot_for(source_path)
+        if (
+            candidate is not None
+            and refs["sourceFrom"]["hash"] in candidate["fileHashes"]
+            and refs["sourceTo"]["hash"] in candidate["fileHashes"]
+        ):
+            source_preload = candidate
+    if source_preload is None:
+        source_preload = read_norm_file(source_path, cwd, {"signal": signal, "maxLines": MAX_HASH_LINES, "store": store})
     dest_preload = read_norm_file(dest_path, cwd, {"signal": signal, "maxLines": MAX_HASH_LINES, "store": store})
     destination_edit, source_edit = _build_cross_edits(kind, refs, source_preload, dest_preload, source_path, dest_path)
 

@@ -18,7 +18,16 @@ from ..hashline.parse import parse_text
 from ..normalize import restore_endings, strip_bom, to_lf
 from ..line_endings import join_separators, separators_for_spans, apply_ending_overrides, split_separators
 from ..paths import to_cwd, to_display_path
-from ..utils import abort_if, is_rec, make_prepare_arguments, split_lines, literal_escape_hints, cnt_diff
+from ..utils import (
+    abort_if,
+    assert_byte_limit,
+    is_rec,
+    make_prepare_arguments,
+    map_io_error,
+    split_lines,
+    literal_escape_hints,
+    cnt_diff,
+)
 from ..prompts import load_p, load_guidelines
 from ..edit_common import (
     with_replace_prompts,
@@ -29,7 +38,7 @@ from ..edit_common import (
 )
 from ..payload_contract import assert_req, norm_req, build_edit_tool_schema
 from ..fs_write import write_atomic, resolve_in_cwd
-from .. import anchor_registry
+from .. import anchor_registry, pre_edit_snapshot
 from .. import hash_store
 from ..served import serve_rows, served_hashes_from_diff
 from ..replace_diff import gen_diff, spans_from_hashes
@@ -161,6 +170,25 @@ def _final_file_bytes(pipe, span):
     return pipe["bom"] + restore_endings(pipe["result"], pipe["originalEnding"]), None
 
 
+def file_state_since_read(mutation_target_path, display_path, expected_normalized, signal=None):
+    """Compare the file on disk with the content the edit was built on (port of commit.ts)."""
+    abort_if(signal)
+    try:
+        with open(mutation_target_path, "r", encoding="utf-8", errors="replace") as handle:
+            raw = handle.read()
+    except FileNotFoundError:
+        return "deleted"
+    except PermissionError as error:
+        raise ValueError(f"[E_ACCESS] File is not readable: {display_path}") from error
+    except OSError as error:
+        import errno
+
+        if getattr(error, "errno", None) == errno.ELOOP:
+            raise ValueError(f"[E_ACCESS] Too many symbolic links while resolving: {display_path}") from error
+        raise map_io_error(error, "read", display_path) from error
+    return "unchanged" if to_lf(strip_bom(raw)[1]) == expected_normalized else "changed"
+
+
 def commit_edit(
     pipe,
     absolute_path,
@@ -197,24 +225,65 @@ def commit_edit(
         )
         return AgentToolResult(content=[TextContent(text=text)], details=details)
 
+
+    pre_edit_snapshot.record_pre_edit_snapshot(
+        {
+            "absolutePath": mutation_target_path,
+            "normalized": pipe["originalNormalized"],
+            "bom": pipe["bom"],
+            "originalEnding": pipe["originalEnding"],
+            "endingSeparators": pipe["originalSeparators"],
+            "fileHashes": pipe["originalHashes"],
+            "hadUtf8DecodeErrors": bool(pipe.get("hadUtf8DecodeErrors")),
+            "identity": pipe["identity"],
+            "served": anchor_registry.served_for_path(mutation_target_path),
+        }
+    )
+
+    assert_byte_limit(final_bytes, pipe["path"])
+
     if pipe.get("hadUtf8DecodeErrors"):
         warnings.append("Non-UTF-8 bytes were shown as U+FFFD; this edit rewrote the file as UTF-8.")
 
+    state = file_state_since_read(mutation_target_path, pipe["path"], pipe["originalNormalized"], signal)
+    if state == "deleted":
+        raise ValueError("[E_OP_ABORTED] Edit aborted: the file was deleted after the edit started.")
+    if state == "changed":
+        raise ValueError(
+            "[E_OP_ABORTED] Edit aborted: the file changed after the edit started. Call read for fresh anchors and retry."
+        )
+
     store = hash_store.load_hash_store()
-    # Persist undo before writing.
-    hash_store.upsert_undo(
-        store,
-        mutation_target_path,
-        {
-            "content": pipe["originalNormalized"],
-            "bom": pipe["bom"],
-            "ending": pipe["originalEnding"],
-            "hashes": pipe["originalHashes"],
-            "resultContent": pipe["result"],
-            **({"resultSeparators": result_separators} if result_separators else {}),
-        },
-    )
-    write_atomic(absolute_path, final_bytes, pipe["identity"])
+    # Persist undo before writing; keep the previous entry so a failed write can put it back.
+    previous_undo = None
+    try:
+        previous_undo = hash_store.get_undo_entry(store, mutation_target_path)
+        hash_store.upsert_undo(
+            store,
+            mutation_target_path,
+            {
+                "content": pipe["originalNormalized"],
+                "bom": pipe["bom"],
+                "ending": pipe["originalEnding"],
+                "hashes": pipe["originalHashes"],
+                "resultContent": pipe["result"],
+                **({"resultSeparators": result_separators} if result_separators else {}),
+            },
+        )
+    except Exception as error:
+        raise ValueError(f"[E_UNDO_UNAVAILABLE] Could not persist undo history for {pipe['path']}.") from error
+    try:
+        abort_if(signal)
+        write_atomic(absolute_path, final_bytes, pipe["identity"])
+    except BaseException:
+        try:
+            if previous_undo is not None:
+                hash_store.upsert_undo(store, mutation_target_path, previous_undo)
+            else:
+                hash_store.delete_undo(store, mutation_target_path)
+        except Exception:
+            pass
+        raise
 
     # Finalize result anchors.
     result_hashes = line_hashes(
