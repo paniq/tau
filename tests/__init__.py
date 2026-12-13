@@ -1,4 +1,4 @@
-"""Test package for tau-py.
+"""Test package for tau.
 
 Importing this package puts ``src/`` on ``sys.path`` so ``tau`` imports work when the
 suite is run from the repository root with ``python -m unittest discover``.

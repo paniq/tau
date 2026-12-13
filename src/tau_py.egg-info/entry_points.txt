@@ -1,2 +1,0 @@
-[console_scripts]
-tau = tau.coding_agent.cli_entry:main
