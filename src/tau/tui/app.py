@@ -1025,10 +1025,12 @@ class TranscriptRenderer:
             out.append("")
         out.append(self._bg_line("", width, "userMessageBg"))
         for line in text.split("\n") or [""]:
-            filled = " " + line
-            styled = t.style(filled, bg="userMessageBg", fg="userMessageText")
-            fill = t.bg("userMessageBg", " " * max(0, width - _visible_width(filled)))
-            out.append(styled + fill)
+            for piece in _split_wrappable(line, _visible_width, max(1, width - 2)) or [""]:
+                piece = piece.lstrip()
+                filled = " " + piece
+                styled = t.style(filled, bg="userMessageBg", fg="userMessageText")
+                fill = t.bg("userMessageBg", " " * max(0, width - _visible_width(filled)))
+                out.append(styled + fill)
         content = msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", [])
         if isinstance(content, list):
             for block in content:
