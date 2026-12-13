@@ -67,8 +67,12 @@ def scratch_root() -> str:
     return tempfile.mkdtemp(prefix="tau-compare-")
 
 
-def write_session(root: str, text: str, session_id: str = "compare"):
-    """A session with one user message and one assistant message holding `text`.
+def write_session(root: str, text: str, session_id: str = "compare", packages: dict | None = None, session_file: str | None = None):
+    """A session with one user message and one assistant message holding `text`,
+    or a copy of an existing session file when ``session_file`` is given.
+
+    ``packages`` maps build name ("node"/"port") to an extension path written into
+    that build's settings.json ``packages``.
 
     Returns (project, node agent dir, port agent dir).
     """
@@ -111,6 +115,12 @@ def write_session(root: str, text: str, session_id: str = "compare"):
             },
         },
     ]
+    if session_file is not None:
+        with open(session_file) as handle:
+            entries = [json.loads(line) for line in handle if line.strip()]
+        for entry in entries:
+            if entry.get("type") == "session":
+                entry["cwd"] = project
 
     agent_dirs = []
     for name in ("node", "port"):
@@ -125,6 +135,8 @@ def write_session(root: str, text: str, session_id: str = "compare"):
             "quietStartup": True,
             "terminal": {"showTerminalProgress": False},
         }
+        if packages and packages.get(name):
+            settings["packages"] = [packages[name]]
         with open(os.path.join(agent_dir, "settings.json"), "w") as handle:
             json.dump(settings, handle, indent=2)
         for file_name in ("models.json", "auth.json"):
@@ -175,6 +187,9 @@ def main() -> int:
     parser.add_argument("--port", default=DEFAULT_PORT)
     parser.add_argument("--show", action="store_true", help="print both screens instead of a diff")
     parser.add_argument("--keep", action="store_true", help="keep the scratch directory")
+    parser.add_argument("--from-session", help="replay an existing session JSONL instead of a synthesized message")
+    parser.add_argument("--packages-node", help="extension path written into the node build's settings packages")
+    parser.add_argument("--packages-port", help="extension path written into the port's settings packages")
     args = parser.parse_args()
     # Shell arguments are literal, so decode the escapes the way pty_capture does.
     send = args.send.encode("utf-8").decode("unicode_escape") if args.send else ""
@@ -189,7 +204,11 @@ def main() -> int:
 
     root = scratch_root()
     try:
-        project, node_agent, port_agent = write_session(root, text)
+        project, node_agent, port_agent = write_session(
+            root, text,
+            packages={"node": args.packages_node, "port": args.packages_port},
+            session_file=args.from_session,
+        )
         node = normalize(screen_of(args.node, node_agent, project, args.rows, send))
         port = normalize(screen_of(args.port, port_agent, project, args.rows, send))
     finally:

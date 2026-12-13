@@ -87,7 +87,11 @@ class Screen:
                     j = i + 2
                     while j < n and data[j] not in ("\x07", "\x1b"):
                         j += 1
-                    i = j + 1 if j < n and data[j] == "\x1b" else j
+                    if j < n and data[j] == "\x1b":
+                        # ST terminator: skip the backslash too, or it leaks into the buffer.
+                        i = j + 2 if j + 1 < n and data[j + 1] == "\\" else j + 1
+                    else:
+                        i = j
                     continue
                 i += 1
                 continue
@@ -115,7 +119,7 @@ class Screen:
         return "\n".join("".join(row).rstrip() for row in self.buf)
 
 
-ANSI_RE = re.compile(r"\x1b\[[\x20-\x2f]*[\x30-\x3f]*[@-~]|\x1b\][^\x07]*\x07")
+ANSI_RE = re.compile(r"\x1b\[[\x20-\x2f]*[\x30-\x3f]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 
 
 def strip_ansi(text: str) -> str:
