@@ -15,7 +15,7 @@ from .okhsl import parse_color
 
 RGB = Tuple[int, int, int]
 
-_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07|\x1b[@-Z\\-_]")
+_ESCAPE_RE = re.compile(r"\x1b\[[\x20-\x2f]*[\x30-\x3f]*[@-~]|\x1b\][^\x07]*\x07|\x1b[@-Z\\-_]")
 
 
 def visible_width(text: str) -> int:

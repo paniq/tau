@@ -32,11 +32,16 @@ class Screen:
                 if m2:
                     i += m2.end()
                     continue  # ignore private modes (?1049h alt screen, ?25l cursor, ...)
-                m = re.match(r"\x1b\[([0-9;]*)([A-Za-z])", data[i:])
+                m = re.match(r"\x1b\[([\x30-\x3f]*)([A-Za-z])", data[i:])
                 if m:
                     params, final = m.group(1), m.group(2)
                     i += m.end()
-                    nums = [int(p) if p else 0 for p in params.split(";")] if params else []
+                    nums = []
+                    for part in params.split(";") if params else []:
+                        try:
+                            nums.append(int(part))
+                        except ValueError:
+                            nums.append(0)  # non-numeric parameter bytes (e.g. ">1")
                     if final in ("H", "f"):
                         r = (nums[0] - 1) if len(nums) > 0 and nums[0] else 0
                         c = (nums[1] - 1) if len(nums) > 1 and nums[1] else 0
@@ -110,7 +115,7 @@ class Screen:
         return "\n".join("".join(row).rstrip() for row in self.buf)
 
 
-ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
+ANSI_RE = re.compile(r"\x1b\[[\x20-\x2f]*[\x30-\x3f]*[@-~]|\x1b\][^\x07]*\x07")
 
 
 def strip_ansi(text: str) -> str:

@@ -138,5 +138,71 @@ class MixedStreamTest(unittest.TestCase):
         self.assertEqual([info["char"] for _, info in parsed], ["h", "é", "l", "l", "o", " ", "✓"])
 
 
+class KittyKeyboardProtocolTest(unittest.TestCase):
+    """CSI u decoding, for terminals that report modifiers (kitty with the protocol)."""
+
+    def key(self, sequence):
+        parser = KeyParser()
+        parser.feed(sequence)
+        return parser.next_key()
+
+    def test_shift_and_alt_enter(self):
+        self.assertEqual(self.key("\x1b[13;2u"), ("shift+enter", {}))
+        self.assertEqual(self.key("\x1b[13;3u"), ("alt+enter", {}))
+        self.assertEqual(self.key("\x1b[13u"), ("enter", {}))
+
+    def test_control_letters(self):
+        self.assertEqual(self.key("\x1b[99;5u"), ("ctrl+c", {}))
+        self.assertEqual(self.key("\x1b[100;5u"), ("ctrl+d", {}))
+        self.assertEqual(self.key("\x1b[97;5u"), ("ctrl+a", {}))
+
+    def test_other_modified_keys(self):
+        self.assertEqual(self.key("\x1b[9;2u"), ("shift+tab", {}))
+        self.assertEqual(self.key("\x1b[111;3u"), ("alt+o", {}))
+        self.assertEqual(self.key("\x1b[27u"), ("escape", {}))
+        self.assertEqual(self.key("\x1b[127u"), ("backspace", {}))
+
+    def test_plain_codepoints_are_characters(self):
+        self.assertEqual(self.key("\x1b[97u"), ("char", {"char": "a"}))
+        self.assertEqual(self.key("\x1b[955u"), ("char", {"char": "λ"}))
+
+    def test_caps_and_num_lock_bits_are_ignored(self):
+        # The wire value is (mask + 1); caps lock is bit 64, num lock bit 128.
+        self.assertEqual(self.key("\x1b[13;65u"), ("enter", {}))
+        self.assertEqual(self.key("\x1b[13;129u"), ("enter", {}))
+        self.assertEqual(self.key("\x1b[13;66u"), ("shift+enter", {}), "caps lock plus shift")
+
+    def test_key_release_and_repeat_are_ignored(self):
+        self.assertEqual(self.key("\x1b[97;1:3u"), ("ignore", {}))
+        self.assertEqual(self.key("\x1b[97;1:2u"), ("ignore", {}))
+        self.assertEqual(self.key("\x1b[97;1:1u"), ("char", {"char": "a"}))
+
+    def test_alternate_keys_do_not_change_the_character(self):
+        self.assertEqual(self.key("\x1b[97:65;2u"), ("char", {"char": "a"}))
+
+    def test_functional_keys_in_the_private_use_area(self):
+        self.assertEqual(self.key("\x1b[57423u"), ("home", {"modifiers": 0}))
+        self.assertEqual(self.key("\x1b[57424u"), ("end", {"modifiers": 0}))
+        self.assertEqual(self.key("\x1b[57421u"), ("pageup", {"modifiers": 0}))
+        self.assertEqual(self.key("\x1b[57426u"), ("delete", {"modifiers": 0}))
+        self.assertEqual(self.key("\x1b[57419;5u"), ("up", {"modifiers": 4}))
+        self.assertEqual(self.key("\x1b[57400u"), ("char", {"char": "1"}))
+
+    def test_protocol_requests_and_replies_are_consumed(self):
+        # The request and the terminal's flag report must not type anything.
+        self.assertEqual(self.key("\x1b[>1u")[0], "unknown")
+        self.assertEqual(self.key("\x1b[?1u")[0], "unknown")
+        parsed = keys_for("\x1b[>1u\x1b[?1uhello")
+        self.assertEqual([info.get("char") for key, info in parsed if key == "char"], list("hello"))
+
+    def test_the_legacy_shift_enter_sequence_still_works(self):
+        self.assertEqual(self.key("\x1b[27;2;13~"), ("shift+enter", {}))
+
+    def test_request_and_pop_sequences(self):
+        from tau.tui.app import KITTY_KEYBOARD_POP, KITTY_KEYBOARD_REQUEST
+
+        self.assertEqual(KITTY_KEYBOARD_REQUEST, "\x1b[>1u")
+        self.assertTrue(KITTY_KEYBOARD_POP.startswith("\x1b["))
+
 if __name__ == "__main__":
     unittest.main()

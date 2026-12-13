@@ -51,7 +51,7 @@ _HELP_ITEMS = (
 
 _KEY_GLYPHS = {"up": "↑", "down": "↓", "left": "←", "right": "→", "pageUp": "pgup", "pageDown": "pgdn"}
 
-_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07|\x1b[@-Z\\-_]")
+_ESCAPE_RE = re.compile(r"\x1b\[[\x20-\x2f]*[\x30-\x3f]*[@-~]|\x1b\][^\x07]*\x07|\x1b[@-Z\\-_]")
 
 # Filter keys, as the port's decoder names them. "default" is set outright; the other
 # four toggle between that mode and their own, matching app.tree.filter.* in the reference.

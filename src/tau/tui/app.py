@@ -47,7 +47,7 @@ def _cursor_styled(line: str, col: int) -> str:
     """Insert the fake cursor (reverse video) at visible column `col`, skipping escapes."""
     global _ESCAPE_RE
     if _ESCAPE_RE is None:
-        _ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07|\x1b[@-Z\\-_]")
+        _ESCAPE_RE = re.compile(r"\x1b\[[\x20-\x2f]*[\x30-\x3f]*[@-~]|\x1b\][^\x07]*\x07|\x1b[@-Z\\-_]")
     out = []
     visible = 0
     i = 0
@@ -76,7 +76,7 @@ def _truncate_to_width(text: str, width: int) -> str:
     if _ESCAPE_RE is None:
         import re
 
-        _ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07|\x1b[@-Z\\-_]")
+        _ESCAPE_RE = re.compile(r"\x1b\[[\x20-\x2f]*[\x30-\x3f]*[@-~]|\x1b\][^\x07]*\x07|\x1b[@-Z\\-_]")
     if _visible_width(text) <= width:
         return text
     result = []
@@ -145,10 +145,16 @@ class Terminal:
     def enter_alt_screen(self):
         # Mouse tracking like the original (tui-alt-screen: 1000+1006), so wheel
         # events reach the app and can scroll the transcript.
-        self.write(f"{CSI}?1049h{CSI}?25l{CSI}?1000h{CSI}?1002h{CSI}?1003h{CSI}?1006h")
+        # Mouse tracking like the original (tui-alt-screen: 1000+1006), so wheel
+        # events reach the app and can scroll the transcript. The kitty keyboard
+        # protocol makes modified keys unambiguous: without it a terminal reports
+        # shift+enter as a plain Enter.
+        self.write(
+            f"{CSI}?1049h{CSI}?25l{CSI}?1000h{CSI}?1002h{CSI}?1003h{CSI}?1006h{KITTY_KEYBOARD_REQUEST}"
+        )
 
     def exit_alt_screen(self):
-        self.write(f"{CSI}?1006l{CSI}?1003l{CSI}?1002l{CSI}?1000l{CSI}?25h{CSI}?1049l")
+        self.write(f"{KITTY_KEYBOARD_POP}{CSI}?1006l{CSI}?1003l{CSI}?1002l{CSI}?1000l{CSI}?25h{CSI}?1049l")
 
 # Logo & path helpers --------------------------------------------------------
 
@@ -167,7 +173,7 @@ def _osc8_link(styled: str, raw_path: str, cwd: str) -> str:
 
 
 def _strip_ansi(text: str) -> str:
-    return re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07|\x1b[@-Z\\-_]", "", text)
+    return re.sub(r"\x1b\[[\x20-\x2f]*[\x30-\x3f]*[@-~]|\x1b\][^\x07]*\x07|\x1b[@-Z\\-_]", "", text)
 
 
 def _kitty_support() -> bool:
@@ -344,6 +350,110 @@ def _get_field(obj, *names):
 
 # Key parsing ----------------------------------------------------------------
 
+# Kitty keyboard protocol (https://sw.kovidgoyal.net/kitty/keyboard-protocol/).
+# The app asks for it on startup (flag 1, disambiguate escape codes) so modified
+# keys arrive as CSI u instead of colliding with plain Enter/Tab/Escape.
+KITTY_KEYBOARD_REQUEST = "\x1b[>1u"
+KITTY_KEYBOARD_POP = "\x1b[<u"
+
+# Modifier bits inside a CSI u sequence, and the caps/num lock bits the protocol
+# ORs into the modifier field.
+MOD_SHIFT = 1
+MOD_ALT = 2
+MOD_CTRL = 4
+MOD_SUPER = 8
+MOD_LOCK_MASK = 64 + 128
+
+# Keys the protocol reports by identifier instead of as text. The values are the
+# functional key codes tau's reference uses (negative), so keypad and navigation
+# keys map onto the same names as their legacy sequences.
+CSI_U_ARROWS = {1: "up", 2: "down", 3: "right", 4: "left"}
+CSI_U_FUNCTIONAL = {
+    -10: "delete",
+    -11: "insert",
+    -12: "pageup",
+    -13: "pagedown",
+    -14: "home",
+    -15: "end",
+}
+# Kitty keeps functional keys in this private use area; the keypad and the
+# navigation block live there.
+KITTY_PUA_START = 57344
+KITTY_PUA_END = 63743
+KITTY_PUA_KEYS = {
+    57399: "0", 57400: "1", 57401: "2", 57402: "3", 57403: "4",
+    57404: "5", 57405: "6", 57406: "7", 57407: "8", 57408: "9",
+    57409: ".", 57410: "/", 57411: "*", 57412: "-", 57413: "+",
+    57414: "enter", 57415: "=", 57416: ",",
+    57417: CSI_U_ARROWS[4], 57418: CSI_U_ARROWS[3], 57419: CSI_U_ARROWS[1], 57420: CSI_U_ARROWS[2],
+    57421: "pageup", 57422: "pagedown", 57423: "home", 57424: "end",
+    57425: "insert", 57426: "delete",
+}
+
+
+def _csi_u_key(params: str) -> Tuple[str, dict]:
+    """Decode `CSI code[:shifted[:base]][;modifier[:event]]u`.
+
+    Returns ("ignore", {}) for key repeat and release events, which the port has
+    no bindings for.
+    """
+    fields = params.split(";")
+    head = fields[0].split(":")
+    try:
+        codepoint = int(head[0])
+    except ValueError:
+        return ("unknown", {"final": "u", "params": params})
+
+    modifier = 0
+    event = 1
+    if len(fields) > 1:
+        sub = fields[1].split(":")
+        try:
+            modifier = int(sub[0]) - 1
+        except ValueError:
+            modifier = 0
+        if len(sub) > 1 and sub[1]:
+            try:
+                event = int(sub[1])
+            except ValueError:
+                event = 1
+    if event != 1:
+        return ("ignore", {})
+
+    modifier &= ~MOD_LOCK_MASK
+    shift = bool(modifier & MOD_SHIFT)
+    alt = bool(modifier & MOD_ALT)
+    ctrl = bool(modifier & MOD_CTRL)
+
+    if KITTY_PUA_START <= codepoint <= KITTY_PUA_END:
+        key = KITTY_PUA_KEYS.get(codepoint)
+        if key is None:
+            return ("ignore", {})
+        if key in CSI_U_ARROWS.values() or key in CSI_U_FUNCTIONAL.values():
+            return (key, {"modifiers": modifier})
+        return ("char", {"char": key})
+
+    if codepoint == 27:
+        return ("escape", {})
+    if codepoint == 9:
+        return ("shift+tab", {}) if shift else ("tab", {})
+    if codepoint == 13:
+        if shift:
+            return ("shift+enter", {})
+        if alt:
+            return ("alt+enter", {})
+        return ("enter", {})
+    if codepoint == 127:
+        return ("backspace", {})
+    if ctrl and 32 <= codepoint <= 126:
+        # The port names control keys "ctrl+" + the letter, e.g. ctrl+c for 99.
+        return ("ctrl+" + chr(codepoint), {})
+    if alt and 32 <= codepoint <= 126:
+        return ("alt+" + chr(codepoint), {})
+    if codepoint < 32 or codepoint > 0x10FFFF:
+        return ("ignore", {})
+    return ("char", {"char": chr(codepoint)})
+
 
 class KeyParser:
     """Parses a byte buffer into key events. Returns (key, rest_buffer)."""
@@ -423,17 +533,18 @@ class KeyParser:
             if button == 65:
                 return ("wheel_down", info)
             return ("mouse_press", info)
+        # CSI parameter and intermediate bytes are 0x20-0x3F, which includes the
+        # ">" of a keyboard-protocol request and the "?" of a terminal's reply.
+        # Consuming them keeps those sequences out of the editor.
+        start = 2
         i = 2
-        if buf[i:i+1] == "O":
-            i = 2
-        params = ""
-        while i < len(buf) and (buf[i].isdigit() or buf[i] == ";"):
-            params += buf[i]
+        while i < len(buf) and 0x20 <= ord(buf[i]) <= 0x3F:
             i += 1
         if i >= len(buf):
             return None  # incomplete
+        params = buf[start:i]
         final = buf[i]
-        self.buffer = buf[i+1:]
+        self.buffer = buf[i + 1 :]
         parts = params.split(";") if params else []
         modifiers = 0
         if len(parts) >= 2:
@@ -479,6 +590,11 @@ class KeyParser:
             if params.startswith("2") and "2" in params:
                 # shift+enter style: ESC[27;2;13~
                 return ("shift+enter", {})
+            return ("shift+tab", {})
+        if final == "P":
+            return ("f1", {})
+        if final == "u":
+            return _csi_u_key(params)
         if final == "Z":
             return ("shift+tab", {})
         if final == "P":
