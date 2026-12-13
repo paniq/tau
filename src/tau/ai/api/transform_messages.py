@@ -41,19 +41,30 @@ def _replace_images_with_placeholder(content, placeholder: str) -> list:
     return result
 
 
+def _content_of(msg):
+    """Messages reach this module both as dataclasses and as plain dicts (anything read
+    back from a session file is a dict), so every field access goes through here."""
+    return msg.content if not isinstance(msg, dict) else msg.get("content")
+
+
+def _copy_of(msg) -> dict:
+    return dict(msg.__dict__) if not isinstance(msg, dict) else dict(msg)
+
+
 def _downgrade_unsupported_images(messages, model) -> list:
     if "image" in (model.input or []):
         return messages
     result = []
     for msg in messages:
         role = msg.role if not isinstance(msg, dict) else msg.get("role")
-        if role == "user" and isinstance(msg.content, list):
-            new = dict(msg.__dict__) if not isinstance(msg, dict) else dict(msg)
-            new["content"] = _replace_images_with_placeholder(msg.content, NON_VISION_USER_IMAGE_PLACEHOLDER)
+        content = _content_of(msg)
+        if role == "user" and isinstance(content, list):
+            new = _copy_of(msg)
+            new["content"] = _replace_images_with_placeholder(content, NON_VISION_USER_IMAGE_PLACEHOLDER)
             result.append(new)
         elif role == "toolResult":
-            new = dict(msg.__dict__) if not isinstance(msg, dict) else dict(msg)
-            new["content"] = _replace_images_with_placeholder(msg.content, NON_VISION_TOOL_IMAGE_PLACEHOLDER)
+            new = _copy_of(msg)
+            new["content"] = _replace_images_with_placeholder(content, NON_VISION_TOOL_IMAGE_PLACEHOLDER)
             result.append(new)
         else:
             result.append(msg)
