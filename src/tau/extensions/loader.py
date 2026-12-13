@@ -51,7 +51,7 @@ def _resolve_extension_entries(directory: str) -> Optional[List[str]]:
             entries = manifest.get("extensions") or []
             resolved = []
             for entry in entries:
-                entry_path = os.path.resolve(directory, entry)
+                entry_path = os.path.realpath(os.path.join(directory, entry))
                 if os.path.exists(entry_path):
                     resolved.append(entry_path)
             if resolved:
