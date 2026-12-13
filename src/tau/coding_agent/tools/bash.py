@@ -230,7 +230,7 @@ def create_bash_tool(cwd: str, shell_path=None, expose_session_environment: bool
             update_dirty[0] = False
             last_update_at[0] = time.time() * 1000
             snapshot = output.snapshot(persist_if_truncated=True)
-            details = {"truncation": snapshot.truncation if snapshot.truncation.truncated else None}
+            details = {"truncation": snapshot.truncation.to_dict() if snapshot.truncation.truncated else None}
             details.update(_output_file_details(snapshot))
             on_update(
                 AgentToolResult(
@@ -271,7 +271,7 @@ def create_bash_tool(cwd: str, shell_path=None, expose_session_environment: bool
             text = snapshot.content or empty_text
             details = None
             if truncation.truncated:
-                details = {"truncation": truncation}
+                details = {"truncation": truncation.to_dict()}
                 details.update(_output_file_details(snapshot))
                 file = snapshot.full_output_file
                 if file is None:

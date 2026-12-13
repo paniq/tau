@@ -36,6 +36,14 @@ def _byte_length(text: str) -> int:
 
 
 class _TempFileStream:
+    """A file that streamed output lands in, ported from utils/output-files.ts.
+
+    Open, write and close failures never raise: they arrive later through `result`, because
+    an unhandled one would take the process down. The first failure removes the file, since a
+    partial file would pass for the full output. Closing a good file still leaves it readable,
+    so `result` keeps reporting the path.
+    """
+
     def __init__(self, prefix: str, suffix: str):
         self._error: Optional[str] = None
         self._path: Optional[str] = None
@@ -45,26 +53,39 @@ class _TempFileStream:
             self._file = os.fdopen(fd, "wb")
         except OSError as error:
             self._error = str(error)
+            self._path = None
 
     @property
     def result(self) -> OutputFileResult:
-        if self._file is None:
+        if self._error or self._path is None:
             return OutputFileResult(kind="failed", error=self._error or "unknown error")
         return OutputFileResult(kind="saved", path=self._path)
 
-    def write(self, data: bytes) -> None:
-        if self._file is not None:
+    def _fail(self, error: OSError) -> None:
+        self._error = str(error)
+        if self._path:
             try:
-                self._file.write(data)
-            except OSError as error:
-                self._error = str(error)
-
-    def close(self) -> None:
-        if self._file is not None:
-            try:
-                self._file.close()
+                os.unlink(self._path)
             except OSError:
                 pass
+            self._path = None
+
+    def write(self, data: bytes) -> None:
+        if self._file is None or self._error:
+            return
+        try:
+            self._file.write(data)
+        except OSError as error:
+            self._fail(error)
+
+    def close(self) -> None:
+        if self._file is None:
+            return
+        try:
+            self._file.close()
+        except OSError as error:
+            self._fail(error)
+        finally:
             self._file = None
 
 

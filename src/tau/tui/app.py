@@ -31,6 +31,7 @@ from typing import List, Optional, Tuple
 from .markdown import _split_wrappable, _split_wrappable_spans
 from .theme import Theme, load_theme, visible_width
 from .tree import TreeSelector
+from ..coding_agent.tools.truncate import DEFAULT_MAX_BYTES, format_size
 
 # ANSI helpers -----------------------------------------------------------------
 
@@ -1521,7 +1522,20 @@ class TranscriptRenderer:
 
         lines: List[str] = []
         if name == "bash":
+            details = _get_field(result, "details") or {}
+            if not isinstance(details, dict):
+                details = {}
+            truncation = details.get("truncation") or {}
+            full_path = details.get("fullOutputPath")
+            full_error = details.get("fullOutputError")
             output = text.strip()
+            # The model already carries the footer in its copy of the output. Showing it twice
+            # is noise, so the display drops it and states the same facts as a warning line.
+            marker = full_path or full_error
+            if truncation.get("truncated") and marker and output.endswith("]"):
+                footer_start = output.rfind("\n\n[")
+                if footer_start != -1 and marker in output[footer_start:]:
+                    output = output[:footer_start].rstrip()
             if output:
                 all_lines = output.split("\n")
                 preview = all_lines if self.expanded else all_lines[-5:]
@@ -1533,6 +1547,24 @@ class TranscriptRenderer:
                         + " " + t.fg("dim", "ctrl+o") + t.fg("muted", " to expand") + t.fg("muted", ")")
                     )
                 lines.extend(t.fg("toolOutput", line) for line in preview)
+            if truncation.get("truncated") or full_path or full_error:
+                warnings = []
+                if full_path:
+                    warnings.append(f"Full output: {full_path}")
+                elif full_error:
+                    warnings.append(f"Could not save the full output: {full_error}")
+                if truncation.get("truncated"):
+                    if truncation.get("truncatedBy") == "lines":
+                        warnings.append(
+                            f"Truncated: showing {truncation.get('outputLines')} of {truncation.get('totalLines')} lines"
+                        )
+                    else:
+                        limit = truncation.get("maxBytes") or DEFAULT_MAX_BYTES
+                        warnings.append(
+                            f"Truncated: {truncation.get('outputLines')} lines shown ({format_size(limit)} limit)"
+                        )
+                lines.append("")
+                lines.append(t.fg("warning", "[" + ". ".join(warnings) + "]"))
             duration_ms = _get_field(result, "durationMs", "duration_ms")
             if duration_ms is not None:
                 lines.append("")
