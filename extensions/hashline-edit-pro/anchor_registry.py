@@ -112,27 +112,45 @@ def _evict_path(state: _Registry, path: str) -> List[str]:
 
 
 def _fresh_allocation(state: _Registry, path: str, lines, checksums) -> List[str]:
-    """Content-based assignment (xxh32 -> table index) aware of current ownership."""
+    """Assign anchors when there is no previous allocation to align against.
+
+    Anchors this session already owns for the same line checksum are reused first, so
+    unchanged lines keep their anchor even when the stored snapshot no longer matches.
+    Anything else gets a content-based anchor (xxh32 -> table index) with a probe around
+    collisions, falling back to minting a free slot.
+    """
     from .hashline.hasher import xxh32, hash_source
     from .utils import get_cached
 
     anchor_count = alphabet.anchor_count()
+    reuse_index: Dict[str, List[str]] = {}
+    for anchor, entry in state.owned.items():
+        if entry["path"] == path:
+            reuse_index.setdefault(entry["checksum"], []).append(anchor)
+    reuse_taken: Dict[str, int] = {}
+
     anchors = []
     cache = {}
     used_this_call = set()
-    for line in lines:
-        c = get_cached(cache, line, hash_source)
-        base_idx = (xxh32(c) >> 14) % anchor_count
-        # probe forward for a free anchor
-        for step in range(anchor_count):
-            idx = (base_idx + step * HASH_PROBE_STRIDE) % anchor_count
-            candidate = alphabet.anchor_at(idx)
-            if candidate not in state.owned and candidate not in used_this_call:
-                break
+    for line, checksum in zip(lines, checksums):
+        candidates = reuse_index.get(checksum) or []
+        taken = reuse_taken.get(checksum, 0)
+        reuse_taken[checksum] = taken + 1
+        if taken < len(candidates):
+            candidate = candidates[taken]
         else:
-            candidate = _mint_anchor(state, path)
+            c = get_cached(cache, line, hash_source)
+            base_idx = (xxh32(c) >> 14) % anchor_count
+            for step in range(anchor_count):
+                idx = (base_idx + step * HASH_PROBE_STRIDE) % anchor_count
+                probe = alphabet.anchor_at(idx)
+                if probe not in state.owned and probe not in used_this_call:
+                    candidate = probe
+                    break
+            else:
+                candidate = _mint_anchor(state, path)
         used_this_call.add(candidate)
-        state.owned[candidate] = {"path": path, "checksum": checksums[len(anchors)]}
+        state.owned[candidate] = {"path": path, "checksum": checksum}
         anchors.append(candidate)
     return anchors
 

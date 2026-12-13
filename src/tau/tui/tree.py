@@ -53,14 +53,14 @@ _KEY_GLYPHS = {"up": "↑", "down": "↓", "left": "←", "right": "→", "pageU
 
 _ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07|\x1b[@-Z\\-_]")
 
-# Control characters that reach the tree as ctrl+<letter>; the tree consumes them
-# as filter keys instead of letting them through to the editor.
+# Filter keys, as the port's decoder names them. "default" is set outright; the other
+# four toggle between that mode and their own, matching app.tree.filter.* in the reference.
 _FILTER_KEYS = {
-    "ctrl+d": "default",
-    "ctrl+t": "no-tools",
-    "ctrl+u": "user-only",
-    "ctrl+l": "labeled-only",
-    "ctrl+a": "all",
+    "ctrl+d": ("default", False),
+    "ctrl+t": ("no-tools", True),
+    "ctrl+u": ("user-only", True),
+    "ctrl+l": ("labeled-only", True),
+    "ctrl+a": ("all", True),
 }
 
 
@@ -850,7 +850,11 @@ class TreeList:
             elif self.on_cancel:
                 self.on_cancel()
         elif key in _FILTER_KEYS:
-            self._set_filter(_FILTER_KEYS[key])
+            mode, toggles = _FILTER_KEYS[key]
+            if toggles:
+                self._toggle_filter(mode)
+            else:
+                self._set_filter(mode)
         elif key == "ctrl+o":
             if info.get("modifiers", 0) & 1:
                 self._cycle_filter(-1)

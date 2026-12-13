@@ -103,6 +103,24 @@ def reg_undo(api, flags=None):
         )
         write_atomic(resolved, restored_bytes)
 
+        current_normalized = "" if current_raw is None else to_lf(strip_bom(current_raw)[1])
+        current_hashes = line_hashes(current_normalized, resolved)
+        # What the undone edit had changed, so the summary can say how many lines went away.
+        replaced = gen_diff(undo["content"], undo["resultContent"], 0, None, undo["hashes"], {"unlimited": True})
+        lines_added = cnt_diff(replaced["diff"], "+")
+        lines_removed = cnt_diff(replaced["diff"], "-")
+        undo_spans = spans_from_hashes(current_hashes, undo["hashes"])
+        diff_result = gen_diff(
+            current_normalized,
+            undo["content"],
+            get_diff_context_lines(),
+            undo["hashes"],
+            current_hashes,
+            None,
+            undo_spans,
+        )
+        undo_diff = diff_result["diff"]
+
         # Restore the anchor snapshot + claims to the pre-edit state.
         store = hash_store.load_hash_store()
         undo_lines = split_lines(undo["content"])
@@ -110,6 +128,7 @@ def reg_undo(api, flags=None):
             hash_store.persist_snapshot(store, resolved, undo["content"], undo["hashes"], [line_checksum(l) for l in undo_lines])
             anchor_registry.free_anchors(resolved)
             anchor_registry.adopt_anchors(resolved, [(undo["hashes"][i], line_checksum(undo_lines[i])) for i in range(len(undo_lines))])
+            serve_rows(resolved, undo["hashes"], undo_lines, served_hashes_from_diff(undo_diff))
         except Exception:
             pass
         clear_undo(resolved)
@@ -117,11 +136,14 @@ def reg_undo(api, flags=None):
         parts = [f"Undone last change on {path}."]
         if current_raw is None:
             parts.append("The file was deleted; restored it from undo history.")
+        if lines_added > 0 or lines_removed > 0:
+            parts.append(f"Removed {lines_added} line(s), restored {lines_removed} line(s).")
         parts.append("Call read for fresh anchors.")
         reclaim = anchor_registry.format_anchor_reclaim_notice(anchor_registry.take_reclaimed_paths())
         if reclaim:
             parts.append(reclaim)
-        return AgentToolResult(content=[TextContent(text="\n".join(parts))], details={"undone": True})
+        details = {"undone": True, "diff": undo_diff, "diffLineNumbers": diff_result["lineNumbers"]}
+        return AgentToolResult(content=[TextContent(text="\n".join(parts))], details=details)
 
     return {
         "name": "undo_last_change",

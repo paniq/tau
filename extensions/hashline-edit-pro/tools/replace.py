@@ -215,7 +215,12 @@ def commit_edit(pipe, absolute_path, mutation_target_path, edit_anchors, prefix_
     notice = "\n\n".join(text_parts)
     return AgentToolResult(
         content=[TextContent(text=notice)],
-        details={"diff": diff, "warnings": warnings, "firstChangedLine": pipe.get("firstChangedLine")},
+        details={
+            "diff": diff,
+            "diffLineNumbers": diff_result["lineNumbers"],
+            "warnings": warnings,
+            "firstChangedLine": pipe.get("firstChangedLine"),
+        },
     )
 
 

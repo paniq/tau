@@ -1192,7 +1192,11 @@ class TranscriptRenderer:
         if ext is not None:
             try:
                 _ext_is_error = bool(_get_field(result, "isError"))
-                return ext(result, self.theme, {"expanded": self.expanded, "isError": _ext_is_error})
+                return ext(
+                    result,
+                    self.theme,
+                    {"expanded": self.expanded, "isError": _ext_is_error, "args": args},
+                )
             except Exception:
                 pass
         is_error = bool(_get_field(result, "isError"))
