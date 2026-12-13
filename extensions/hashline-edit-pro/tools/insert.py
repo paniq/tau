@@ -90,7 +90,11 @@ def reg_insert(api, flags=None):
                 cwd,
                 {"signal": signal},
             )
-            return commit_edit(pipe, absolute, resolved, [ref["hash"], ref["hash"]], literal_escapes, signal)
+            return commit_edit(
+                pipe, absolute, resolved, [ref["hash"], ref["hash"]], literal_escapes, signal,
+                verb="inserted", noop_noun="Insertion",
+                folded_anchor_lines=0 if anchor_line is None else 1,
+            )
 
         return queued_edit(target_path, cwd, signal, work)
 

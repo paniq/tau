@@ -165,7 +165,12 @@ def _run(kind, refs, source_path, dest_path, cwd, signal, absolute, resolved, wa
         preload = read_norm_file(source_path, cwd, {"signal": signal, "maxLines": MAX_HASH_LINES, "store": store})
         edit = _build_single_file_edit(kind, refs, preload, source_path)
         pipe = exec_pipeline(source_path, edit, cwd, {"signal": signal})
-        return commit_edit(pipe, absolute, resolved, [edit["remove_from"], edit["remove_to"]], warnings, signal)
+        verb = "copied" if kind == "copy" else "moved"
+        noop_noun = "Copy" if kind == "copy" else "Move"
+        return commit_edit(
+            pipe, absolute, resolved, [edit["remove_from"], edit["remove_to"]], warnings, signal,
+            verb=verb, noop_noun=noop_noun,
+        )
 
     # Cross-file.
     source_preload = read_norm_file(source_path, cwd, {"signal": signal, "maxLines": MAX_HASH_LINES, "store": store})
@@ -173,23 +178,35 @@ def _run(kind, refs, source_path, dest_path, cwd, signal, absolute, resolved, wa
     destination_edit, source_edit = _build_cross_edits(kind, refs, source_preload, dest_preload, source_path, dest_path)
 
     from ..fs_write import resolve_in_cwd
+    from ..response import build_cross_move_response
     from tau.agent_core.agent_loop import AgentToolResult
     from tau.ai.types import TextContent
 
     dest_info = resolve_in_cwd(dest_path, cwd)
     dest_pipe = exec_pipeline(dest_path, destination_edit, cwd, {"signal": signal})
+    if kind == "copy":
+        # A copy never touches the source file, so it is a plain single-file commit.
+        return commit_edit(
+            dest_pipe, dest_info["absolute"], dest_info["resolved"],
+            [destination_edit["remove_from"], destination_edit["remove_to"]], warnings, signal,
+            verb="copied", noop_noun="Copy",
+        )
     dest_result = commit_edit(
         dest_pipe, dest_info["absolute"], dest_info["resolved"],
         [destination_edit["remove_from"], destination_edit["remove_to"]], warnings, signal,
+        verb="moved", noop_noun="Move",
     )
-    if kind == "move" and source_edit is not None:
-        src_pipe = exec_pipeline(source_path, source_edit, cwd, {"signal": signal})
-        commit_edit(src_pipe, absolute, resolved, [source_edit["remove_from"], source_edit["remove_to"]], [], signal)
-    verb = "copied" if kind == "copy" else "moved"
-    return AgentToolResult(
-        content=[TextContent(text=f"{verb.capitalize()} {dest_pipe['path']} successfully.")],
-        details={"diff": dest_result.details.get("diff", "") if hasattr(dest_result, "details") else ""},
+    src_pipe = exec_pipeline(source_path, source_edit, cwd, {"signal": signal})
+    src_result = commit_edit(
+        src_pipe, absolute, resolved, [source_edit["remove_from"], source_edit["remove_to"]], warnings, signal,
+        verb="moved", noop_noun="Move",
     )
+    src_span = src_pipe["spans"][0] if src_pipe.get("spans") else None
+    moved_lines = (src_span["end"] - src_span["start"] + 1) if src_span else 0
+    text, details = build_cross_move_response(
+        src_pipe["path"], dest_pipe["path"], src_result.details, dest_result.details, moved_lines, warnings
+    )
+    return AgentToolResult(content=[TextContent(text=text)], details=details)
 
 
 def _same_path(a, b):

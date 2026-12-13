@@ -89,40 +89,42 @@ class EditResultTest(ExtensionTestCase):
         numbers = [1, 2, 2, 3]
         result = text_result("ignored", {"diff": diff, "diffLineNumbers": numbers})
         lines = self.plain(self.renderers.render_edit_result(result, self.theme, {}))
-        self.assertEqual(lines[0], "1 │   atsux│alpha")
-        self.assertEqual(lines[1], "2 │ -aaaac│beta")
-        self.assertEqual(lines[2], "2 │ +zzzzz│BETA")
-        self.assertEqual(lines[3], "3 │   danww│gamma")
+        self.assertEqual(lines[0], "ignored")
+        self.assertEqual(lines[1], "")
+        self.assertEqual(lines[2], "1 │   atsux│alpha")
+        self.assertEqual(lines[3], "2 │ -aaaac│beta")
+        self.assertEqual(lines[4], "2 │ +zzzzz│BETA")
+        self.assertEqual(lines[5], "3 │   danww│gamma")
     def test_gutter_width_follows_the_largest_line_number(self):
         diff = "-aaaac│one\n+zzzzz│two"
         result = text_result("x", {"diff": diff, "diffLineNumbers": [100, 100]})
         lines = self.plain(self.renderers.render_edit_result(result, self.theme, {}))
-        self.assertTrue(lines[0].startswith("100 │ -"))
+        self.assertTrue(lines[2].startswith("100 │ -"))
 
     def test_diff_without_line_numbers_is_shown_as_is(self):
         diff = "-aaaac│one\n+zzzzz│two"
         result = text_result("x", {"diff": diff})
         lines = self.plain(self.renderers.render_edit_result(result, self.theme, {}))
-        self.assertEqual(lines[0], "-aaaac│one")
+        self.assertEqual(lines[2], "-aaaac│one")
 
     def test_preview_is_capped_and_reports_the_rest(self):
         diff = "\n".join(f"-aaaac│line {i}" for i in range(30))
         numbers = [i + 1 for i in range(30)]
         result = text_result("x", {"diff": diff, "diffLineNumbers": numbers})
         lines = self.plain(self.renderers.render_edit_result(result, self.theme, {}))
-        self.assertEqual(len(lines), self.renderers.RESULT_PREVIEW_LINES + 1)
+        self.assertEqual(len(lines), self.renderers.RESULT_PREVIEW_LINES + 3)
         self.assertIn("14 more diff lines", lines[-1])
 
     def test_expanded_shows_up_to_forty_lines(self):
         diff = "\n".join(f"-aaaac│line {i}" for i in range(30))
         result = text_result("x", {"diff": diff})
         lines = self.plain(self.renderers.render_edit_result(result, self.theme, {"expanded": True}))
-        self.assertEqual(len(lines), 30)
+        self.assertEqual(len(lines), 32)
 
     def test_warnings_render_after_the_diff(self):
         result = text_result("x", {"diff": "-aaaac│one", "warnings": ["[W_STUFF] careful"]})
         lines = self.plain(self.renderers.render_edit_result(result, self.theme, {}))
-        self.assertEqual(lines, ["-aaaac│one", "", "[W_STUFF] careful"])
+        self.assertEqual(lines, ["x", "", "-aaaac│one", "", "Warnings:", "[W_STUFF] careful"])
 
     def test_errors_render_the_message_only(self):
         result = text_result("[E_STALE_ANCHOR] gone", {"diff": "-aaaac│one"})

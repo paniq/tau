@@ -11,7 +11,8 @@ from ..utils import make_prepare_arguments, split_lines, cnt_diff
 from ..hashline.hash import line_hashes
 from ..hashline.hasher import line_checksum
 from ..hashline.apply import changed_range
-from ..replace_diff import gen_diff, spans_from_hashes
+from ..replace_diff import gen_diff, gen_patch, spans_from_hashes
+from ..response import build_metrics
 from ..prompts import load_p, load_guidelines
 from ..edit_common import with_undo_prompts, DEFAULT_EDIT_FLAGS
 from ..config import get_diff_context_lines
@@ -142,7 +143,25 @@ def reg_undo(api, flags=None):
         reclaim = anchor_registry.format_anchor_reclaim_notice(anchor_registry.take_reclaimed_paths())
         if reclaim:
             parts.append(reclaim)
-        details = {"undone": True, "diff": undo_diff, "diffLineNumbers": diff_result["lineNumbers"]}
+        restored = changed_range(current_normalized, undo["content"])
+        patch_result = gen_patch(path, current_normalized, undo["content"])
+        details = {
+            "diff": undo_diff,
+            "diffLineNumbers": [line if line is not None else None for line in diff_result["lineNumbers"]],
+            "patch": patch_result["patch"],
+            "metrics": build_metrics(
+                "applied",
+                1,
+                0,
+                1 if reclaim else 0,
+                restored["firstChangedLine"] if restored else None,
+                restored["lastChangedLine"] if restored else None,
+                added_lines=lines_removed,
+                removed_lines=lines_added,
+            ),
+        }
+        if patch_result["truncated"]:
+            details["patchTruncated"] = True
         return AgentToolResult(content=[TextContent(text="\n".join(parts))], details=details)
 
     return {

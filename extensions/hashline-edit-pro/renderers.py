@@ -37,6 +37,33 @@ def _result_text(result) -> str:
 _BATCH_HEADER_RE = re.compile(r"^batch \d+:\n")
 
 
+def _extract_summary(text):
+    """The model-facing summary line, if the text carries one (no anchor rows)."""
+    if not text or "│" in text:
+        return None
+    match = re.search(r"\n\n(?:Warnings|Hints):\n", text)
+    summary = text[: match.start()] if match else text
+    return summary if summary else None
+
+
+def _extract_hints(text):
+    marker = "\n\nHints:\n"
+    index = text.find(marker)
+    if index < 0:
+        return None
+    return [line for line in text[index + len(marker) :].split("\n") if line] or None
+
+def _extract_warnings(text):
+    marker = "\n\nWarnings:\n"
+    index = text.find(marker)
+    if index < 0:
+        return None
+    block = text[index + len(marker) :]
+    hints_at = block.find("\n\nHints:\n")
+    if hints_at >= 0:
+        block = block[:hints_at]
+    return [line for line in block.split("\n") if line] or None
+
 def _split_batch_header(diff, line_numbers):
     """Split the "batch N:" line a batched diff carries off its body."""
     if not diff:
@@ -133,6 +160,11 @@ def render_edit_result(result, theme, options) -> list:
             lines.append(theme.fg("error", text))
         return lines
     details = _get_field(result, "details") or {}
+    text = _result_text(result)
+    sections: list = []
+    summary = _extract_summary(text)
+    if summary:
+        sections.append(summary.split("\n"))
 
     batch = _get_field(details, "batch")
     if batch is not None and not _get_field(batch, "last", True):
@@ -142,12 +174,15 @@ def render_edit_result(result, theme, options) -> list:
             return [theme.fg("warning", f"In batch {batch_id} (queued)")]
     diff = details.get("diff") if isinstance(details, dict) else getattr(details, "diff", None)
     warnings = details.get("warnings") if isinstance(details, dict) else getattr(details, "warnings", None)
+    if not warnings:
+        warnings = _extract_warnings(text)
     line_numbers = (
         details.get("diffLineNumbers") if isinstance(details, dict) else getattr(details, "diffLineNumbers", None)
     )
     header, diff, line_numbers = _split_batch_header(diff, line_numbers)
+    diff_section = []
     if header is not None:
-        lines.append(theme.fg("warning", header))
+        diff_section.append(theme.fg("warning", header))
     if diff and line_numbers:
         diff = with_line_numbers(diff, line_numbers)
     if diff:
@@ -160,20 +195,25 @@ def render_edit_result(result, theme, options) -> list:
                 + theme.fg("dim", "ctrl+o")
                 + theme.fg("muted", " to expand)")
             )
-        lines.extend(shown)
-
+        diff_section.extend(shown)
+    if diff_section:
+        sections.append(diff_section)
     if warnings:
-        # Sections are separated by a blank line, as buildAppliedText joins them.
-        if lines:
+        sections.append(["Warnings:"] + [theme.fg("warning", warning) for warning in warnings])
+    hints = details.get("hints") if isinstance(details, dict) else getattr(details, "hints", None)
+    if not hints:
+        hints = _extract_hints(text)
+    if hints:
+        sections.append(["Hints:"] + [theme.fg("dim", hint) for hint in hints])
+    if not sections:
+        stripped = text.strip()
+        if stripped:
+            sections.append([theme.fg("toolOutput", line) for line in stripped.split("\n")])
+    lines: list = []
+    for index, section in enumerate(sections):
+        if index:
             lines.append("")
-        for warning in warnings:
-            lines.append(theme.fg("warning", warning))
-
-    if not lines:
-        text = _result_text(result).strip()
-        if text:
-            for line in text.split("\n"):
-                lines.append(theme.fg("toolOutput", line))
+        lines.extend(section)
     return lines
 
 

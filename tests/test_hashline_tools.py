@@ -81,7 +81,28 @@ class ReplaceToolTest(ExtensionTestCase):
             ctx=self.ctx(),
         )
         self.assertEqual(self.read_file("a.txt"), "alpha\nBETA\ngamma\n")
-        self.assertIn("-", self.text_of(result))
+        self.assertTrue(self.text_of(result).startswith("Successfully replaced in "))
+        details = getattr(result, "details", None) or {}
+        self.assertIn("BETA", details["diff"])
+        self.assertTrue(details["patch"])
+        self.assertEqual(details["metrics"]["classification"], "applied")
+        self.assertEqual(details["metrics"]["removed_lines"], 1)
+        self.assertEqual(details["metrics"]["added_lines"], 1)
+
+    def test_noop_edit_reports_classification(self):
+        self.write_file("a.txt", "alpha\nbeta\n")
+        anchors = self.anchors()
+        result = self.replace(
+            "t2",
+            {"path": "a.txt", "remove_from": anchors[0], "remove_to": anchors[0], "text": "alpha"},
+            ctx=self.ctx(),
+        )
+        text = self.text_of(result)
+        self.assertTrue(text.startswith("No changes made to "))
+        self.assertIn("Classification: noop", text)
+        details = getattr(result, "details", None) or {}
+        self.assertEqual(details["metrics"]["classification"], "noop")
+        self.assertEqual(details["classification"], "noop")
 
     def test_replaces_a_range(self):
         self.write_file("a.txt", "one\ntwo\nthree\n")

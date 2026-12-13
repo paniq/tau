@@ -107,6 +107,11 @@ def exec_pipeline(target_path, params, cwd, options=None):
     span = None if is_noop else span_for_edit(original_hashes, effective_edit["hash_bounds"][0]["hash"], effective_edit["hash_bounds"][1]["hash"], result)
     spans = [span] if span else None
 
+    if is_noop:
+        total_added_lines = total_removed_lines = 0
+    else:
+        total_removed_lines = (span["end"] - span["start"] + 1) if span else 0
+        total_added_lines = len(effective_edit["content_lines"])
     result_hashes = (
         original_hashes
         if is_noop
@@ -133,6 +138,8 @@ def exec_pipeline(target_path, params, cwd, options=None):
         "firstChangedLine": anchor_result.get("firstChangedLine"),
         "lastChangedLine": anchor_result.get("lastChangedLine"),
         "resultHashes": result_hashes,
+        "totalAddedLines": total_added_lines,
+        "totalRemovedLines": total_removed_lines,
         "originalHashes": original_hashes,
         "identity": norm["identity"],
         "spans": spans,
@@ -154,9 +161,20 @@ def _final_file_bytes(pipe, span):
     return pipe["bom"] + restore_endings(pipe["result"], pipe["originalEnding"]), None
 
 
-def commit_edit(pipe, absolute_path, mutation_target_path, edit_anchors, prefix_warnings, signal):
+def commit_edit(
+    pipe,
+    absolute_path,
+    mutation_target_path,
+    edit_anchors,
+    prefix_warnings,
+    signal,
+    verb="replaced",
+    noop_noun="Replacement",
+    folded_anchor_lines=0,
+):
     from tau.agent_core.agent_loop import AgentToolResult
     from tau.ai.types import TextContent
+    from ..response import build_changed, build_noop
 
     warnings = [*prefix_warnings, *pipe["warnings"]]
     span = pipe["spans"][0] if pipe.get("spans") else (
@@ -164,11 +182,23 @@ def commit_edit(pipe, absolute_path, mutation_target_path, edit_anchors, prefix_
     )
     final_bytes, result_separators = _final_file_bytes(pipe, span)
 
-    if pipe["result"] == pipe["originalNormalized"]:
-        return AgentToolResult(
-            content=[TextContent(text=f"No changes made to {pipe['path']}. The edit produced identical content.")],
-            details={"diff": "", "classification": "noop"},
+    # Identical content AND identical bytes is a noop; identical content with
+    # different bytes (separator normalization) still commits the byte fix.
+    content_unchanged = pipe["result"] == pipe["originalNormalized"]
+    original_bytes = pipe["bom"] + join_separators(pipe["originalNormalized"], pipe["originalSeparators"])
+    if content_unchanged and (span is None or final_bytes == original_bytes):
+        text, details = build_noop(
+            pipe["path"],
+            pipe.get("noopEdit"),
+            safe_snap_id(absolute_path, "noop edit"),
+            {"edits_attempted": 1, "noop_edits_count": 1 if pipe.get("noopEdit") else 0},
+            warnings,
+            noop_noun=noop_noun,
         )
+        return AgentToolResult(content=[TextContent(text=text)], details=details)
+
+    if pipe.get("hadUtf8DecodeErrors"):
+        warnings.append("Non-UTF-8 bytes were shown as U+FFFD; this edit rewrote the file as UTF-8.")
 
     store = hash_store.load_hash_store()
     # Persist undo before writing.
@@ -186,42 +216,40 @@ def commit_edit(pipe, absolute_path, mutation_target_path, edit_anchors, prefix_
     )
     write_atomic(absolute_path, final_bytes, pipe["identity"])
 
-    # Finalize result anchors and serve the diff rows.
+    # Finalize result anchors.
     result_hashes = line_hashes(
         pipe["result"],
         mutation_target_path,
         previous={"content": pipe["originalNormalized"], "hashes": pipe["originalHashes"], **({"spans": [span]} if span else {})},
         store=store,
     )
-    diff_result = gen_diff(
-        pipe["originalNormalized"],
-        pipe["result"],
-        get_diff_context_lines(),
-        result_hashes,
-        pipe["originalHashes"],
-        None,
-        [span] if span else None,
-    )
-    diff = diff_result["diff"]
-    wanted = served_hashes_from_diff(diff)
-    serve_rows(mutation_target_path, result_hashes, split_lines(pipe["result"]), wanted)
-
     reclaim = anchor_registry.format_anchor_reclaim_notice(anchor_registry.take_reclaimed_paths())
     if reclaim:
         warnings.append(reclaim)
-    text_parts = [diff]
-    if warnings:
-        text_parts.append("\n".join(warnings))
-    notice = "\n\n".join(text_parts)
-    return AgentToolResult(
-        content=[TextContent(text=notice)],
-        details={
-            "diff": diff,
-            "diffLineNumbers": diff_result["lineNumbers"],
-            "warnings": warnings,
-            "firstChangedLine": pipe.get("firstChangedLine"),
+    text, details = build_changed(
+        pipe["path"],
+        pipe["originalNormalized"],
+        pipe["originalHashes"],
+        pipe["result"],
+        result_hashes,
+        warnings,
+        safe_snap_id(absolute_path, "post-edit"),
+        {
+            "edits_attempted": 1,
+            "noop_edits_count": 1 if pipe.get("noopEdit") else 0,
+            "first_changed_line": pipe.get("firstChangedLine"),
+            "last_changed_line": pipe.get("lastChangedLine"),
+            "added_lines": max(0, pipe.get("totalAddedLines", 0) - folded_anchor_lines),
+            "removed_lines": max(0, pipe.get("totalRemovedLines", 0) - folded_anchor_lines),
         },
+        spans=[span] if span else None,
+        verb=verb,
+        diff_context_lines=get_diff_context_lines(),
     )
+    serve_rows(
+        mutation_target_path, result_hashes, split_lines(pipe["result"]), served_hashes_from_diff(details["diff"])
+    )
+    return AgentToolResult(content=[TextContent(text=text)], details=details)
 
 
 def reg_replace(api, flags=None):
