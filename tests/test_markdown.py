@@ -208,5 +208,44 @@ class RenderingTest(unittest.TestCase):
         self.assertEqual(seen["highlight"], ("x=1", "py"))
 
 
+class WrapFlowTest(unittest.TestCase):
+    """Wrapping runs over words, not over markdown segments.
+
+    A segment boundary is not a break opportunity: punctuation that follows an inline
+    code span belongs to the word before it, and a segment's leading space must not widen
+    the indent of the line it lands on.
+    """
+
+    def test_punctuation_after_a_code_span_stays_with_it(self):
+        text = ("see `datafile.json`, plus modules for editing, places, tables, and a "
+                "workspace that goes on for a while")
+        for line in render(text, width=46):
+            self.assertFalse(line.startswith(","), line)
+            self.assertFalse(line.startswith("."), line)
+
+    def test_a_segment_starting_with_a_space_does_not_open_a_line(self):
+        text = ("an `initial check-in` of it that lives at tukan and looks like a viewer "
+                "with several words after the code span")
+        lines = render(text, width=46)
+        self.assertGreater(len(lines), 1)
+        for line in lines[1:]:
+            self.assertFalse(line.startswith(" "), line)
+
+    def test_no_line_carries_a_trailing_space(self):
+        text = "a `cli.py`, `viewer.html`, `viewer.js` and `globals.d.ts` in one list that wraps"
+        for line in render(text, width=46):
+            self.assertEqual(line, line.rstrip(), repr(line))
+
+    def test_list_continuations_share_one_indent(self):
+        text = ("1. A new subject, `tukan` that is an initial check-in of it and lives at "
+                "tukan and looks like a viewer with `cli.py` in it\n"
+                "2. Second item that is long enough to wrap around as well please yes")
+        lines = render(text, width=60)
+        first = next(index for index, line in enumerate(lines) if line.startswith("1."))
+        second = next(index for index, line in enumerate(lines) if line.startswith("2."))
+        indents = {len(line) - len(line.lstrip()) for line in lines[first + 1:second]}
+        self.assertEqual(len(indents), 1, lines)
+
+
 if __name__ == "__main__":
     unittest.main()

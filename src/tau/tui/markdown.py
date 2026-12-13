@@ -598,31 +598,71 @@ class MarkdownRenderer:
         return (text, merged)
 
     def _wrap(self, line: Line, width: int) -> List[Line]:
-        """Word-wrap a segment line, keeping each segment's style."""
+        """Word-wrap a segment line, keeping each segment's style.
+
+        Wrapping runs over wrap units, not over segments: a unit is a word together with
+        the whitespace after it. Wrapping per segment let punctuation that follows an
+        inline code span open a line on its own, and let a segment's leading space widen
+        the indent of the line it landed on.
+        """
         flat = [(text, style) for text, style in line if text]
         if width <= 0 or not flat:
             return [flat]
         if sum(self.visible_width(text) for text, _ in flat) <= width:
             return [flat]
+        units = _wrap_units(flat)
         out: List[Line] = []
         current: Line = []
         current_width = 0
-        for text, style in flat:
+        for text, style in units:
             for piece in _split_wrappable(text, self.visible_width, width):
                 piece_width = self.visible_width(piece)
                 if current and current_width + piece_width > width:
-                    out.append(current)
+                    out.append(_rstrip_line(current))
                     current = []
                     current_width = 0
                 current.append((piece, style))
                 current_width += piece_width
         if current:
-            out.append(current)
+            out.append(_rstrip_line(current))
         return out or [[]]
 
     def _wrap_cell(self, text: str, width: int) -> List[str]:
         """A table cell as plain strings, wrapped to its column."""
         return ["".join(segment[0] for segment in line) for line in self._wrap(parse_inline(text), width)]
+
+
+def _rstrip_line(line: Line) -> Line:
+    """Drop the whitespace a wrap left at the end of a line; the frame pads it anyway."""
+    if not line:
+        return line
+    text, style = line[-1]
+    stripped = text.rstrip()
+    if stripped == text:
+        return line
+    return line[:-1] + ([(stripped, style)] if stripped else [])
+
+
+def _wrap_units(line: Line) -> List[Segment]:
+    """Split a segment line into (word plus the whitespace after it, style) units.
+
+    Whitespace attaches to the word before it, across segment boundaries too, so a comma
+    that follows an inline code span stays with that span instead of opening a line.
+    """
+    units: List[Segment] = []
+    for text, style in line:
+        for piece in re.split(r"(\s+)", text):
+            if not piece:
+                continue
+            if piece.isspace():
+                if units:
+                    previous, previous_style = units[-1]
+                    units[-1] = (previous + piece, previous_style)
+                else:
+                    units.append((piece, style))
+                continue
+            units.append((piece, style))
+    return units
 
 
 def _longest_word(text: str) -> int:
