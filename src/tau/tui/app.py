@@ -792,36 +792,6 @@ class Editor:
 # Transcript rendering -------------------------------------------------------
 
 
-def _wrap_segments(segments: List[Tuple[str, dict]], width: int) -> List[List[Tuple[str, dict]]]:
-    """Wrap styled segments into lines no wider than `width` (visible chars)."""
-    if width <= 0:
-        width = 1
-    out_lines: List[List[Tuple[str, dict]]] = [[]]
-    cur_width = 0
-    for text, style in segments:
-        # Split on existing newlines, then wrap.
-        parts = text.split("\n")
-        for pi, part in enumerate(parts):
-            if pi > 0:
-                out_lines.append([])
-                cur_width = 0
-            start = 0
-            while start < len(part):
-                # Fit as much as possible.
-                remaining = width - cur_width
-                if remaining <= 0:
-                    out_lines.append([])
-                    cur_width = 0
-                    remaining = width
-                chunk = part[start : start + remaining]
-                # Avoid splitting in the middle; just take `remaining` chars.
-                out_lines[-1].append((chunk, style))
-                cur_width += len(chunk)
-                start += len(chunk)
-    # Drop a trailing empty line if the last line is empty and there was content.
-    return out_lines
-
-
 class TranscriptRenderer:
     def __init__(self, theme: Theme, hide_thinking: bool):
         self.theme = theme
@@ -1522,35 +1492,6 @@ class TranscriptRenderer:
             return lines or [[]]
         except Exception:
             return [[(line, {"fg": "mdCodeBlock"})] for line in code.split("\n")]
-
-    def _inline(self, text: str, fg: Optional[str], italic: bool) -> List[Tuple[str, dict]]:
-        """Parse inline **bold**, `code`, and *italic* into segments."""
-        import re
-
-        segs: List[Tuple[str, dict]] = []
-        pattern = re.compile(
-            r"(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*|(?<!\$)\$(?!\s)[^$\n]+?(?<!\s)\$(?!\$))"
-        )
-        pos = 0
-        for m in pattern.finditer(text):
-            if m.start() > pos:
-                segs.append((text[pos:m.start()], {"fg": fg, "italic": italic}))
-            token = m.group(0)
-            if token.startswith("**"):
-                segs.append((token[2:-2], {"fg": fg, "bold": True, "italic": italic}))
-            elif token.startswith("`"):
-                segs.append((token[1:-1], {"fg": fg or "mdCode", "italic": italic}))
-            elif token.startswith("$"):
-                from .latex import render_latex
-
-                rendered = render_latex(token[1:-1])
-                segs.append((rendered if rendered is not None else token, {"fg": fg, "italic": italic}))
-            else:
-                segs.append((token[1:-1], {"fg": fg, "italic": True}))
-            pos = m.end()
-        if pos < len(text):
-            segs.append((text[pos:], {"fg": fg, "italic": italic}))
-        return segs or [(text, {"fg": fg, "italic": italic})]
 
     def _join_line(self, segments: List) -> str:
         """Render markdown segments to ANSI: styles, code spans, links and math."""
