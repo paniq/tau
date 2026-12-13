@@ -62,7 +62,19 @@ def _anchor_owner_path(args) -> "str | None":
     return None
 
 
-def render_edit_call(tool_name: str, args, theme) -> str:
+def format_preview(diff: str, theme, expanded: bool = False) -> str:
+    """The preview body under a call line: colored diff, capped like a result."""
+    lines = diff.split("\n")
+    max_lines = 40 if expanded else RESULT_PREVIEW_LINES
+    shown = [_color_diff_line(line, theme) for line in lines[:max_lines]]
+    if len(lines) > max_lines:
+        shown.append(theme.fg("muted", f"... {len(lines) - max_lines} more diff lines"))
+    return "\n".join(shown)
+
+
+def render_edit_call(tool_name: str, args, theme, context=None) -> str:
+    """The call line, plus the live preview diff while the tool has not run yet."""
+    context = context if isinstance(context, dict) else {}
     args = args if isinstance(args, dict) else {}
     path = args.get("path") if isinstance(args.get("path"), str) else None
     if not path:
@@ -82,13 +94,25 @@ def render_edit_call(tool_name: str, args, theme) -> str:
         path_display = theme.fg("accent", anchor)
     else:
         path_display = theme.fg("toolOutput", "...")
-    return theme.fg("toolTitle", theme.bold(tool_name)) + " " + path_display
+    text = theme.fg("toolTitle", theme.bold(tool_name)) + " " + path_display
+
+    preview = context.get("preview")
+    if not isinstance(preview, dict) or context.get("execution_started"):
+        return text
+    if preview.get("error"):
+        return text + "\n\n" + theme.fg("error", str(preview["error"]))
+    diff = preview.get("diff")
+    if diff:
+        return text + "\n\n" + format_preview(diff, theme, bool(context.get("expanded")))
+    return text
 
 
 def render_edit_result(result, theme, options) -> list:
     options = options or {}
     expanded = bool(options.get("expanded"))
     is_error = bool(options.get("isError"))
+    if options.get("isPartial"):
+        return [theme.fg("warning", "Editing...")]
     lines: list = []
 
     if is_error:
@@ -129,11 +153,103 @@ def render_edit_result(result, theme, options) -> list:
     return lines
 
 
+def _cached_hashes(path: str):
+    """Anchors the hash store already has cached for a path, without touching the disk."""
+    import os
+
+    from . import hash_store
+
+    entry = hash_store._cache_get(path)
+    if entry is None:
+        try:
+            entry = hash_store._cache_get(os.path.realpath(path))
+        except OSError:
+            entry = None
+    return entry["hashes"] if entry else None
+
+
+def anchor_line_of(anchor: str, path, cwd):
+    """The line an anchor points at, per the cached snapshot; None when unknown."""
+    from .paths import to_cwd
+
+    if not path or not isinstance(cwd, str):
+        return None
+    hashes = _cached_hashes(to_cwd(path, cwd))
+    if not hashes:
+        return None
+    try:
+        return hashes.index(anchor) + 1
+    except ValueError:
+        return None
+
+
+def render_read_call(args, theme, context=None) -> str:
+    """Decorate the built-in read call line when the offset is a served anchor.
+
+    Mirrors renderReadCall: a numeric or missing offset needs no suffix; an anchor gets
+    ":<line> (<anchor>)" once the line is known, else ":<anchor> +<limit>".
+    """
+    context = context if isinstance(context, dict) else {}
+    args = args if isinstance(args, dict) else {}
+    offset = args.get("offset")
+    if not isinstance(offset, str) or not offset.strip() or offset.strip().isdigit():
+        return None
+    from .hashline.parse import parse_hash_ref
+
+    try:
+        anchor = parse_hash_ref(offset.strip())["hash"]
+    except ValueError:
+        return None
+    limit = args.get("limit")
+    if not (isinstance(limit, int) and not isinstance(limit, bool) and limit >= 1):
+        limit = None
+    line = anchor_line_of(anchor, args.get("path"), context.get("cwd"))
+    if line is None:
+        label = f":{anchor}" + (f" +{limit}" if limit is not None else "")
+    elif limit is None:
+        label = f":{line} ({anchor})"
+    else:
+        label = f":{line}-{line + limit - 1} ({anchor})"
+    base = context.get("builtin_call_line")
+    text = base() if callable(base) else theme.fg("toolTitle", theme.bold("read"))
+    return text + theme.fg("warning", label)
+
+
+def render_grep_call(args, theme, context=None) -> str:
+    """Port of fmtGrepCall: grep <pattern> <qualifiers>."""
+    args = args if isinstance(args, dict) else {}
+    pattern = args.get("pattern")
+    pattern_display = (
+        theme.fg("accent", pattern) if isinstance(pattern, str) and pattern else theme.fg("toolOutput", "...")
+    )
+    qualifiers = []
+    path = args.get("path")
+    if isinstance(path, str) and path:
+        qualifiers.append(path)
+    glob = args.get("glob")
+    if isinstance(glob, str) and glob:
+        qualifiers.append(glob)
+    if args.get("literal") is True:
+        qualifiers.append("literal")
+    if args.get("ignoreCase") is True:
+        qualifiers.append("case-insensitive")
+    if isinstance(args.get("context"), (int, float)) and not isinstance(args.get("context"), bool):
+        qualifiers.append(f"context {args['context']}")
+    if isinstance(args.get("limit"), (int, float)) and not isinstance(args.get("limit"), bool):
+        qualifiers.append(f"limit {args['limit']}")
+    text = theme.fg("toolTitle", theme.bold("grep")) + " " + pattern_display
+    if qualifiers:
+        text += " " + theme.fg("dim", " ".join(qualifiers))
+    return text
+
+
 def render_read_result(result, theme, options) -> list:
     """Hashline read: anchored rows with line-number gutters, shown when expanded."""
     options = options or {}
     expanded = bool(options.get("expanded"))
     is_error = bool(options.get("isError"))
+    if options.get("isPartial"):
+        return [theme.fg("warning", "Reading...")]
     text = _result_text(result).strip()
     lines: list = []
     if is_error:
@@ -213,6 +329,8 @@ def render_grep_result(result, theme, options) -> list:
     options = options or {}
     expanded = bool(options.get("expanded"))
     is_error = bool(options.get("isError"))
+    if options.get("isPartial"):
+        return [theme.fg("warning", "Searching...")]
     text = _result_text(result).strip()
     if is_error:
         # The reference prefixes grep error text with a newline.

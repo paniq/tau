@@ -22,7 +22,15 @@ from .write_hook import served_hash_echo_denial
 from .auto_read_all import build_auto_read_all_injection, auto_read_all_budget
 from .constants import AUTO_READ_ALL_CUSTOM_TYPE
 from .batch import plan_assistant_message, register_default_planners, finalize_turn
-from .renderers import render_edit_call, render_edit_result, render_read_result, render_grep_result
+from .renderers import (
+    render_edit_call,
+    render_edit_result,
+    render_grep_call,
+    render_grep_result,
+    render_read_call,
+    render_read_result,
+)
+from .preview import PREVIEWS
 from .tools.insert import reg_insert
 from .tools.undo import reg_undo, clear_undo
 from .model_gate import ANCHOR_TOOL_NAMES, model_disabled
@@ -69,12 +77,17 @@ def _with_renderers(defn):
     """Attach extension-provided TUI renderers so tau's TUI consults them (approach (a))."""
     name = defn.get("name")
     if name in ("replace", "replace_match", "insert", "copy", "move", "undo_last_change"):
-        defn["renderCall"] = lambda args, theme, _t=name: render_edit_call(_t, args, theme)
+        defn["renderCall"] = lambda args, theme, context=None, _t=name: render_edit_call(_t, args, theme, context)
         defn["renderResult"] = render_edit_result
     elif name == "read":
+        defn["renderCall"] = render_read_call
         defn["renderResult"] = render_read_result
     elif name == "grep":
+        defn["renderCall"] = render_grep_call
         defn["renderResult"] = render_grep_result
+    preview_fn = PREVIEWS.get(name)
+    if preview_fn is not None:
+        defn["preview"] = preview_fn
     return defn
 
 

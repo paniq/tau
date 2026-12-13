@@ -125,6 +125,9 @@ class ExtensionHost:
             "renderCall": _field(defn, "renderCall", "render_call"),
             "renderResult": _field(defn, "renderResult", "render_result"),
             "renderShell": _field(defn, "renderShell", "render_shell"),
+            # An optional (args, ctx, signal) -> {"diff"|"path"|"error"} function the TUI
+            # runs while the tool call's arguments stream in, to preview the edit.
+            "preview": _field(defn, "preview", "preview_fn"),
         }
         snippet = _field(defn, "promptSnippet", "prompt_snippet")
         guidelines = _field(defn, "promptGuidelines", "prompt_guidelines")

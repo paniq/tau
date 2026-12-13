@@ -193,6 +193,24 @@ def _kitty_transmit(image_id: int, b64: str) -> str:
     return "".join(parts)
 
 
+class _PendingResult:
+    """Empty stand-in passed to renderResult while a tool is still running."""
+
+    content: List = []
+    details = None
+    is_error = False
+
+
+class _PreviewSignal:
+    """AbortSignal look-alike backed by a threading.Event (tools check `.aborted`)."""
+
+    def __init__(self, event):
+        self._event = event
+
+    @property
+    def aborted(self) -> bool:
+        return self._event.is_set()
+
 def _message_content_text(message: dict) -> str:
     """Join the text blocks of a message (or custom_message) content."""
     content = message.get("content")
@@ -815,6 +833,10 @@ class TranscriptRenderer:
         self.hide_thinking = hide_thinking
         self._hidden_thinking_label = "Thinking..."
         self._results_by_id: dict = {}
+        # Live edit previews and the ids of tool calls still running; the app owns both
+        # and hands over the same objects so a preview landing repaints the block.
+        self.previews: dict = {}
+        self.running_calls: set = set()
         self._thinking_overrides: dict = {}
         self._meta: List[Optional[dict]] = []
         self.cwd = os.getcwd()
@@ -1048,7 +1070,13 @@ class TranscriptRenderer:
             is_error = bool(_get_field(result, "isError"))
             bg_token = "toolErrorBg" if is_error else "toolSuccessBg"
 
-        content_lines = [self._format_tool_call_line(name, args)]
+        context = {
+            "cwd": self.cwd,
+            "expanded": self.expanded,
+            "execution_started": result is None and call_id in self.running_calls,
+            "preview": self.previews.get(call_id, {}).get("preview") if result is None else None,
+        }
+        content_lines = [self._format_tool_call_line(name, args, context)]
         if name == "edit" and result is not None and not is_error:
             details = _get_field(result, "details") or {}
             diff_text = details.get("diff") if isinstance(details, dict) else getattr(details, "diff", None)
@@ -1056,6 +1084,9 @@ class TranscriptRenderer:
                 content_lines.extend(self._diff_lines(diff_text))
         if result is not None:
             content_lines.extend(self._format_tool_result_lines(name, args, result))
+        elif self._partial_result_lines(name, args):
+            # Tools that render a placeholder while running ("Editing...", "Reading...").
+            content_lines.extend(self._partial_result_lines(name, args))
 
         lines = [""]
         lines.append(self._bg_line("", width, bg_token))
@@ -1084,17 +1115,25 @@ class TranscriptRenderer:
         if not renderers:
             return None
         return renderers.get(kind)
-    def _format_tool_call_line(self, name: str, args: dict) -> str:
-        """Port of the per-tool renderCall formats (core/tools/renderers/*)."""
-        t = self.theme
-
+    def _format_tool_call_line(self, name: str, args: dict, context: Optional[dict] = None) -> str:
+        """Extension renderCall if the tool has one, otherwise the built-in format."""
         ext = self._extension_tool_renderer(name, "renderCall")
         if ext is not None:
             try:
-                return ext(args, self.theme)
+                render_context = dict(context or {})
+                # Extensions may decorate the built-in line instead of replacing it,
+                # which keeps hyperlinks and arg formatting in one place.
+                render_context.setdefault("builtin_call_line", lambda: self._builtin_tool_call_line(name, args))
+                rendered = ext(args, self.theme, render_context)
+                if isinstance(rendered, str) and rendered:
+                    return rendered
             except Exception:
                 pass
+        return self._builtin_tool_call_line(name, args)
 
+    def _builtin_tool_call_line(self, name: str, args: dict) -> str:
+        """Port of the per-tool renderCall formats (core/tools/renderers/*)."""
+        t = self.theme
         def path_display(raw, empty_fallback: Optional[str] = None):
             if raw is None:
                 return t.fg("error", "[invalid arg]")
@@ -1183,6 +1222,16 @@ class TranscriptRenderer:
         if len(pairs) > 100:
             pairs = pairs[:97] + "..."
         return f"{header} {t.fg('muted', pairs)}"
+
+    def _partial_result_lines(self, name: str, args: dict) -> List[str]:
+        """The placeholder an extension renders while its tool is still running."""
+        ext = self._extension_tool_renderer(name, "renderResult")
+        if ext is None:
+            return []
+        try:
+            return ext(_PendingResult(), self.theme, {"expanded": self.expanded, "isError": False, "args": args, "isPartial": True})
+        except Exception:
+            return []
 
     def _format_tool_result_lines(self, name: str, args: dict, result) -> List[str]:
         """Port of the per-tool renderResult formats (collapsed state)."""
@@ -1705,7 +1754,12 @@ class InteractiveApp:
         self.parser = KeyParser()
         self.renderer = TranscriptRenderer(self.theme, hide_thinking)
         self.renderer.extension_host = getattr(self.session, "extension_host", None)
-
+        # Live edit previews and in-flight tool calls, shared with the transcript renderer.
+        self.previews: dict = {}
+        self._running_calls: set = set()
+        self._preview_lock = threading.Lock()
+        self.renderer.previews = self.previews
+        self.renderer.running_calls = self._running_calls
         self.transcript: List[str] = []  # rendered transcript lines (ANSI)
         # Absolute transcript line where the viewport starts; None = pinned to the bottom.
         self._view_start: Optional[int] = None
@@ -1798,10 +1852,25 @@ class InteractiveApp:
             name = event.get("toolName")
             if name:
                 self._active_tools[name] = True
+            call_id = event.get("toolCallId")
+            if call_id:
+                with self._preview_lock:
+                    self._running_calls.add(call_id)
+                self._cancel_preview(call_id)
+            # Render the block now: while the tool runs it shows the extension's partial
+            # state ("Editing..."), and a fast tool would otherwise skip that frame.
+            self._refresh_transcript()
         elif etype == "tool_execution_end":
             name = event.get("toolName")
             if name in self._active_tools:
                 del self._active_tools[name]
+            call_id = event.get("toolCallId")
+            if call_id:
+                with self._preview_lock:
+                    self._running_calls.discard(call_id)
+                self._cancel_preview(call_id)
+                with self._preview_lock:
+                    self.previews.pop(call_id, None)
         elif etype in ("agent_end", "turn_end"):
             self.streaming_message = None
             self._refresh_transcript()
@@ -1819,13 +1888,99 @@ class InteractiveApp:
             # The partial assistant message lives only in the loop's context snapshot
             # until message_end, so append it here to show live streaming.
             messages.append(streaming)
+        self._schedule_tool_previews(messages)
         width = max(20, self.terminal.cols)
         rendered = self.renderer.render_messages(messages, width, self.running)
         with self._lock:
             self.transcript = rendered
+    # -- live edit previews
+
+    PREVIEW_DEBOUNCE = 0.12
+
+    def _schedule_tool_previews(self, messages: list):
+        """Run each pending edit tool's preview off the render thread.
+
+        Mirrors the reference's makeRenderCall: preview while the arguments settle, drop
+        the preview once the tool starts or its result lands.
+        """
+        host = getattr(self.session, "extension_host", None)
+        if host is None:
+            return
+        results = self.renderer._results_by_id
+        for message in messages:
+            role = _get_field(message, "role")
+            if role != "assistant":
+                continue
+            content = _get_field(message, "content") or []
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if _get_field(block, "type") != "toolCall":
+                    continue
+                call_id = _get_field(block, "id")
+                name = _get_field(block, "name")
+                if not call_id or not name:
+                    continue
+                renderers = host.get_tool_renderers(name) or {}
+                preview_fn = renderers.get("preview")
+                if preview_fn is None or call_id in results or call_id in self._running_calls:
+                    continue
+                args = _get_field(block, "arguments") or {}
+                if not isinstance(args, dict) or not args:
+                    continue
+                key = json.dumps(args, sort_keys=True, default=str)
+                with self._preview_lock:
+                    entry = self.previews.get(call_id)
+                    if entry is not None and entry.get("key") == key:
+                        continue  # these exact arguments are already previewed
+                    if entry is not None and entry.get("cancel") is not None:
+                        entry["cancel"].set()
+                    cancel = threading.Event()
+                    self.previews[call_id] = {
+                        "key": key,
+                        "state": "pending",
+                        "preview": None,
+                        "cancel": cancel,
+                    }
+                threading.Thread(
+                    target=self._run_preview,
+                    args=(call_id, name, key, args, preview_fn, cancel),
+                    daemon=True,
+                ).start()
+
+    def _run_preview(self, call_id, name, key, args, preview_fn, cancel):
+        """Off-thread preview worker; `cancel` doubles as the debounce delay."""
+        signal = _PreviewSignal(cancel)
+        cancel.wait(self.PREVIEW_DEBOUNCE)
+        if cancel.is_set() or signal.aborted:
+            return
+        host = self.session.extension_host
+        cwd = getattr(host, "cwd", None) or os.getcwd()
+        try:
+            result = preview_fn(args, cwd, signal)
+        except Exception:
+            result = None
+            result = None
+        if cancel.is_set() or signal.aborted:
+            return
+        with self._preview_lock:
+            entry = self.previews.get(call_id)
+            if entry is None or entry.get("key") != key:
+                return
+            entry["preview"] = result if isinstance(result, dict) else None
+            entry["state"] = "done"
+        self._mark_dirty()
+
+    def _cancel_preview(self, call_id):
+        with self._preview_lock:
+            entry = self.previews.get(call_id)
+            if entry is None:
+                return
+            cancel = entry.get("cancel")
+            if cancel is not None:
+                cancel.set()
 
     # -- startup header & loaded resources
-
     def _build_startup_lines(self) -> List[str]:
         """Port of the startup header + loaded-resources block (interactive-mode.ts)."""
         t = self.theme

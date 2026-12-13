@@ -456,5 +456,24 @@ class HashStoreTest(ExtensionTestCase):
         self.assertEqual(after[0], before[0])
         self.assertEqual(after[2], before[2])
         self.assertNotEqual(after[1], before[1])
+
+    def test_anchors_survive_a_restart(self):
+        """The hash store is the only thing that outlives the process."""
+        self.write_file("a.txt", "one\ntwo\nthree\n")
+        read = self.tool("read")["execute"]
+        before = [line.split("│", 1)[0] for line in self.text_of(read("t1", {"path": "a.txt"}, ctx=self.ctx())).split("\n")]
+        self.tool("replace")["execute"](
+            "t2",
+            {"path": "a.txt", "remove_from": before[1], "remove_to": before[1], "text": "TWO CHANGED"},
+            ctx=self.ctx(),
+        )
+        after = [line.split("│", 1)[0] for line in self.text_of(read("t3", {"path": "a.txt"}, ctx=self.ctx())).split("\n")]
+        # A fresh registry means a fresh process: everything must come back from the store.
+        self.ext.anchor_registry.reset_registry_for_tests()
+        store = self.ext.hash_store
+        with store._cache_lock:
+            store._snapshot_cache.clear()
+        restarted = [line.split("│", 1)[0] for line in self.text_of(read("t4", {"path": "a.txt"}, ctx=self.ctx())).split("\n")]
+        self.assertEqual(restarted, after)
 if __name__ == "__main__":
     unittest.main()
