@@ -1296,7 +1296,9 @@ class TranscriptRenderer:
             "execution_started": result is None and call_id in self.running_calls,
             "preview": self.previews.get(call_id, {}).get("preview") if result is None else None,
         }
-        content_lines = [self._format_tool_call_line(name, args, context)]
+        # A multi-line command (heredocs, chained lines) arrives as one string;
+        # the frame writer emits bare LFs inside it, so split into frame lines.
+        content_lines = self._format_tool_call_line(name, args, context).split("\n")
         if name == "edit" and result is not None and not is_error:
             details = _get_field(result, "details") or {}
             diff_text = details.get("diff") if isinstance(details, dict) else getattr(details, "diff", None)
