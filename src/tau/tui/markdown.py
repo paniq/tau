@@ -350,6 +350,7 @@ class MarkdownRenderer:
         latex: Optional[Callable[[str], Optional[str]]] = None,
         link: Optional[Callable[[str, str], str]] = None,
         default_fg: Optional[str] = None,
+        default_italic: bool = False,
     ):
         self.theme = theme
         self.visible_width = visible_width
@@ -358,6 +359,7 @@ class MarkdownRenderer:
         self._latex = latex
         self._link = link
         self.default_fg = default_fg
+        self.default_italic = default_italic
 
     # -- entry point
 
@@ -413,11 +415,25 @@ class MarkdownRenderer:
         line = [segments] + body if segments else body
         return self._wrap(line, width)
 
+    def _base_style(self) -> Dict:
+        """The style a caller asked for on top of the document: a thinking block renders
+        its prose in the thinking colour and italic, and inline emphasis still wins."""
+        style: Dict = {}
+        if self.default_fg:
+            style["fg"] = self.default_fg
+        if self.default_italic:
+            style["italic"] = True
+        return style
+
     def _render_paragraph(self, block: Block, width: int) -> List[Line]:
         # Soft line breaks inside a paragraph stay breaks, as in the reference.
+        base = self._base_style()
         lines: List[Line] = []
         for source_line in block.text.split("\n"):
-            lines.extend(self._wrap(parse_inline(source_line), width))
+            segments = parse_inline(source_line)
+            if base:
+                segments = [self._style_text(segment, base) for segment in segments]
+            lines.extend(self._wrap(segments, width))
         return lines
 
     def _render_code(self, block: Block, width: int) -> List[Line]:

@@ -1667,6 +1667,7 @@ class TranscriptRenderer:
             mermaid=self._render_mermaid,
             latex=render_latex,
             default_fg=fg,
+            default_italic=italic,
         )
         lines = renderer.render(text, width)
         return [self._highlight_query(line) for line in lines]

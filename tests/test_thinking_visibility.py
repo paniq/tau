@@ -142,6 +142,26 @@ class ThinkingRenderTest(unittest.TestCase):
         self.assertIn("Thinking...", lines[1])
         self.assertTrue(any("the answer" in line for line in lines))
 
+    def test_shown_thinking_carries_the_thinking_style(self):
+        # The shown text has to look like the hidden label: thinking colour, italic.
+        theme = load_theme("dark")
+        red, green, blue = theme.colors["thinkingText"]
+        renderer = TranscriptRenderer(theme, False)
+        lines = renderer.render_messages(session_messages(), 80, False)
+        thinking = [line for line in lines if "Let me list the directory." in line][0]
+        self.assertIn("\x1b[3m", thinking)
+        self.assertIn(f"\x1b[38;2;{red};{green};{blue}m", thinking)
+        label = TranscriptRenderer(theme, True).render_messages(session_messages(), 80, False)
+        self.assertIn(f"\x1b[38;2;{red};{green};{blue}m", [line for line in label if "Thinking..." in line][0])
+
+    def test_ordinary_assistant_text_is_left_unstyled(self):
+        renderer = TranscriptRenderer(load_theme("dark"), False)
+        lines = renderer.render_messages(
+            [AssistantMessage(content=[TextContent(text="plain prose")], stop_reason="stop")], 80, False)
+        prose = [line for line in lines if "plain prose" in line][0]
+        self.assertNotIn("\x1b[3m", prose)
+        self.assertNotIn("\x1b[38;2;", prose)
+
 
 if __name__ == "__main__":
     unittest.main()
