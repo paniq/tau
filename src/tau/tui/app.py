@@ -182,21 +182,96 @@ def _kitty_support() -> bool:
     return os.environ.get("TERM_PROGRAM", "").lower() == "kitty"
 
 
-def _png_size(data: bytes) -> Tuple[int, int]:
-    if data[:8] != b"\x89PNG\r\n\x1a\n":
-        return 0, 0
-    width, height = struct.unpack(">II", data[16:24])
-    return width, height
+def _image_size(data: bytes) -> Tuple[int, int]:
+    """(width, height) in pixels for PNG, JPEG, GIF and WebP; (0, 0) otherwise.
+
+    Header-only parsing, no decoding: the kitty path re-encodes the bytes it is
+    given and only needs the dimensions to scale the placement to cells.
+    """
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        if len(data) < 24:
+            return 0, 0
+        return struct.unpack(">II", data[16:24])
+    if data[:2] == b"\xff\xd8":
+        return _jpeg_size(data)
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        if len(data) < 10:
+            return 0, 0
+        return struct.unpack("<HH", data[6:10])
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return _webp_size(data)
+    return 0, 0
 
 
-def _kitty_transmit(image_id: int, b64: str) -> str:
-    """Transmit image bytes without displaying (a=t), chunked per the protocol."""
+def _jpeg_size(data: bytes) -> Tuple[int, int]:
+    i = 2
+    n = len(data)
+    while i + 1 < n:
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        j = i
+        while j < n and data[j] == 0xFF:
+            j += 1  # fill bytes before the marker
+        if j >= n:
+            break
+        marker = data[j]
+        i = j + 1
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+            continue  # markers without a segment
+        if i + 2 > n:
+            break
+        seg_len = struct.unpack(">H", data[i : i + 2])[0]
+        # Start-of-frame markers carry the dimensions; C4/C8/CC are JPEG-LS/huffman
+        # variants without them.
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            if i + 7 > n:
+                break
+            height, width = struct.unpack(">HH", data[i + 3 : i + 7])
+            return width, height
+        i += seg_len
+    return 0, 0
+
+
+def _webp_size(data: bytes) -> Tuple[int, int]:
+    # VP8X: extended format, canvas size minus one, 24-bit LE at chunk+12.
+    if data[12:16] == b"VP8X" and len(data) >= 30:
+        w = int.from_bytes(data[24:27], "little") + 1
+        h = int.from_bytes(data[27:30], "little") + 1
+        return w, h
+    # VP8 : lossy, 3-byte sync code then 14-bit LE width/height.
+    if data[12:16] == b"VP8 " and len(data) >= 30:
+        # Frame starts at offset 20: 3-byte sync code, then 16-bit LE width/height
+        # whose low 14 bits are the dimensions.
+        w = struct.unpack("<H", data[23:25])[0] & 0x3FFF
+        h = struct.unpack("<H", data[25:27])[0] & 0x3FFF
+        return w, h
+    # VP8L: lossless, signature byte 0x2f then 14-bit LE dimensions.
+    if data[12:16] == b"VP8L" and len(data) >= 25 and data[20] == 0x2F:
+        bits = int.from_bytes(data[21:25], "little")
+        return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+    return 0, 0
+
+
+def _kitty_transmit(image_id: int, b64: str, cols: int, rows: int) -> str:
+    """Transmit image bytes with the display size, chunked per the protocol.
+
+    Mirrors the node build's encodeKitty: the first chunk carries the full
+    parameter set, continuations only m. m=1 marks "more chunks follow"; the
+    last chunk (m=0) completes the image.
+    """
     parts = []
     chunk = 4096
+    first = True
     for i in range(0, len(b64), chunk):
         piece = b64[i : i + chunk]
-        more = 1 if i + chunk < len(b64) else 0
-        parts.append(f"\x1b_Ga=t,t=d,f=100,i={image_id},q=2,m={more};{piece}\x07")
+        last = i + chunk >= len(b64)
+        if first:
+            head = f"\x1b_Ga=T,f=100,q=2,C=1,c={cols},r={rows},i={image_id},m={0 if last else 1};"
+            parts.append(head + piece + "\x1b\\")
+            first = False
+        else:
+            parts.append(f"\x1b_Gm={0 if last else 1};{piece}\x1b\\")
     return "".join(parts)
 
 
@@ -491,6 +566,18 @@ class KeyParser:
                 return ("alt+enter", {})
             if buf[1] == "[" or buf[1] == "O":
                 return self._parse_csi(buf)
+            if buf[1] == "[":
+                return self._parse_csi(buf)
+            if buf[1] in "O":
+                return self._parse_csi(buf)
+            if buf[1] in "]*_PX^":
+                # String sequences (OSC/APC/DCS/...): terminals answer these with
+                # BEL- or ST-terminated replies (kitty graphics errors, cursor
+                # reports). Consume them whole; leaking the payload types it into
+                # the editor as text.
+                if not self._parse_string_sequence(buf):
+                    return None  # unterminated so far, wait for more
+                return self.next_key()
             # Alt+<char>
             self.buffer = buf[2:]
             if buf[1] == "\x7f":
@@ -503,6 +590,26 @@ class KeyParser:
         # character here. Counting bytes would swallow the characters that follow.
         self.buffer = buf[1:]
         return ("char", {"char": ch})
+
+    def _parse_string_sequence(self, buf: str) -> bool:
+        # buf starts with ESC followed by ] _ P X ^ etc. Ends at BEL or ST (ESC \).
+        # True when consumed, False while unterminated (wait for more input).
+        i = 2
+        while i < len(buf):
+            if buf[i] == "\x07":
+                self.buffer = buf[i + 1 :]
+                return True
+            if buf[i] == "\x1b":
+                if i + 1 >= len(buf):
+                    return False  # ST may be split across reads
+                if buf[i + 1] == "\\":
+                    self.buffer = buf[i + 2 :]
+                    return True
+                # An ESC inside a string sequence is malformed; resync on it.
+                self.buffer = buf[i:]
+                return True
+            i += 1
+        return False
 
     def _parse_csi(self, buf: str) -> Optional[Tuple[str, dict]]:
         # buf starts with ESC [ or ESC O
@@ -1566,7 +1673,7 @@ class TranscriptRenderer:
             raw = base64.b64decode(data)
         except Exception:
             raw = b""
-        w_px, h_px = _png_size(raw)
+        w_px, h_px = _image_size(raw)
         if not _kitty_support() or not (w_px and h_px):
             label = f"[image: {mime or 'unknown'}" + (f" {w_px}x{h_px}" if w_px else "") + "]"
             return [" " + self.theme.fg("muted", label)], []
@@ -2324,15 +2431,17 @@ class InteractiveApp:
         if _kitty_support() and self.renderer._placements:
             # Drop placements from the previous frame; they are re-placed below. Only
             # worth sending when there are any, since it is otherwise invisible noise.
-            out.append("\x1b_Ga=d\x07")
+            out.append("\x1b_Ga=d,d=A,q=2\x1b\\")
         last = len(frame) - 1
         for i, line in enumerate(frame):
             if i < transcript_height:
                 for image_id, pcols, prows in self.renderer._placements.get(start + i, ()):
                     if image_id not in self._transmitted:
                         self._transmitted.add(image_id)
-                        out.append(_kitty_transmit(image_id, self.renderer._image_data[image_id]))
-                    out.append(f"\x1b_Gi={image_id},c={pcols},r={prows},z=-1,C=1\x07")
+                        out.append(
+                            _kitty_transmit(image_id, self.renderer._image_data[image_id], pcols, prows)
+                        )
+                    out.append(f"\x1b_Ga=p,q=2,C=1,c={pcols},r={prows},i={image_id}\x1b\\")
             if self._mouse_sel and i < transcript_height:
                 abs_line = self._last_start + i
                 (s_line, s_col), (e_line, e_col) = self._mouse_sel["start"], self._mouse_sel["end"]

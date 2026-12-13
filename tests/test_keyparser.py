@@ -204,5 +204,44 @@ class KittyKeyboardProtocolTest(unittest.TestCase):
         self.assertEqual(KITTY_KEYBOARD_REQUEST, "\x1b[>1u")
         self.assertTrue(KITTY_KEYBOARD_POP.startswith("\x1b["))
 
+class StringSequenceTest(unittest.TestCase):
+    """Terminal string replies (APC/OSC/DCS) are consumed whole, never typed.
+
+    Kitty answers a rejected graphics command with an APC reply; leaking its
+    payload types "Gi=1;EINVAL:..." into the editor, which then gets submitted
+    as a user message.
+    """
+
+    def test_kitty_graphics_error_reply_bel_terminated(self):
+        parsed = keys_for("\x1b_Gi=1;EINVAL:Zero width/height not allowed\x07ok")
+        self.assertEqual([info.get("char") for key, info in parsed if key == "char"], list("ok"))
+
+    def test_kitty_graphics_error_reply_st_terminated(self):
+        parsed = keys_for("\x1b_Gi=1;EINVAL:Zero width/height not allowed\x1b\\ok")
+        self.assertEqual([info.get("char") for key, info in parsed if key == "char"], list("ok"))
+
+    def test_st_split_across_reads_waits(self):
+        parser = KeyParser()
+        parser.feed("\x1b_Gi=1;x")
+        self.assertIsNone(parser.next_key())
+        self.assertEqual(parser.buffer, "\x1b_Gi=1;x")
+        parser.feed("\x1b\\ok")
+        events = []
+        while True:
+            event = parser.next_key()
+            if event is None:
+                break
+            events.append(event)
+        self.assertEqual([info.get("char") for key, info in events if key == "char"], list("ok"))
+
+    def test_osc_title_reply_is_consumed(self):
+        parsed = keys_for("\x1b]0;tau - project\x07ok")
+        self.assertEqual([info.get("char") for key, info in parsed if key == "char"], list("ok"))
+
+    def test_alt_combinations_still_work(self):
+        self.assertEqual(one("\x1ba"), ("alt+a", {}))
+        self.assertEqual(one("\x1b\r"), ("alt+enter", {}))
+
+
 if __name__ == "__main__":
     unittest.main()
