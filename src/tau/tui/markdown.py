@@ -663,33 +663,51 @@ def _zip_rows(cell_lines: List[List[str]]) -> List[List[str]]:
     return [[lines[index] if index < len(lines) else "" for lines in cell_lines] for index in range(height)]
 
 
-def _split_wrappable(text: str, visible_width, width: int) -> List[str]:
-    """Split text into chunks that fit `width`, breaking at spaces where possible."""
+def _split_wrappable_spans(text: str, visible_width, width: int) -> List[Tuple[str, int]]:
+    """Like `_split_wrappable`, but each chunk carries the offset it starts at in `text`.
+
+    The input editor needs the offsets to place the caret on the display row it belongs
+    to, so the split cannot throw them away.
+    """
     if visible_width(text) <= width:
-        return [text]
-    pieces: List[str] = []
+        return [(text, 0)]
+    spans: List[Tuple[str, int]] = []
     current = ""
+    current_start = 0
+    offset = 0
     for word in re.split(r"(\s+)", text):
         if not word:
+            offset += len(word)
             continue
-        candidate = current + word
-        if visible_width(candidate) <= width:
-            current = candidate
+        word_start = offset
+        offset += len(word)
+        if visible_width(current + word) <= width:
+            if not current:
+                current_start = word_start
+            current += word
             continue
         if current:
-            pieces.append(current)
+            spans.append((current, current_start))
             current = ""
         if visible_width(word) > width:
             while visible_width(word) > width:
                 cut = _cut_at(word, width, visible_width)
-                pieces.append(word[:cut])
+                spans.append((word[:cut], word_start))
                 word = word[cut:]
+                word_start += cut
             current = word
+            current_start = word_start
         else:
             current = word
+            current_start = word_start
     if current:
-        pieces.append(current)
-    return pieces
+        spans.append((current, current_start))
+    return spans
+
+
+def _split_wrappable(text: str, visible_width, width: int) -> List[str]:
+    """Split text into chunks that fit `width`, breaking at spaces where possible."""
+    return [piece for piece, _ in _split_wrappable_spans(text, visible_width, width)]
 
 
 def _cut_at(text: str, width: int, visible_width) -> int:

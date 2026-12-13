@@ -28,7 +28,7 @@ import tty
 import time
 from typing import List, Optional, Tuple
 
-from .markdown import _split_wrappable
+from .markdown import _split_wrappable, _split_wrappable_spans
 from .theme import Theme, load_theme, visible_width
 from .tree import TreeSelector
 
@@ -69,6 +69,15 @@ def _cursor_styled(line: str, col: int) -> str:
         out.append("\x1b[7m \x1b[27m")
     return "".join(out)
 
+
+def _caret_span(spans: List[Tuple[str, int]], col: int) -> int:
+    """Index of the display row a caret at column `col` belongs to: the last span starting
+    at or before it, so a caret sitting on a row break lands at the start of the next row."""
+    index = 0
+    for position, (_, start) in enumerate(spans):
+        if start <= col:
+            index = position
+    return index
 
 def _truncate_to_width(text: str, width: int) -> str:
     """Cut `text` to `width` visible characters, preserving ANSI escape sequences."""
@@ -2411,7 +2420,10 @@ class InteractiveApp:
         overlay_lines = self._render_overlay(cols)
         # A selector takes the screen over: the reference swaps the editor out for it, so
         # the editor box is not drawn while any overlay is open.
-        editor_lines = [] if self.overlay is not None else self._render_editor(cols)
+        if self.overlay is not None:
+            editor_lines, caret_row, caret_col = [], 0, 0
+        else:
+            editor_lines, caret_row, caret_col = self._render_editor(cols)
         footer_height = len(footer)
         editor_height = len(editor_lines) + len(menu_lines) + len(overlay_lines) + len(pending_lines)
         transcript_height = max(1, rows - editor_height - footer_height)
@@ -2475,8 +2487,9 @@ class InteractiveApp:
         # stale below the frame (a previous, taller render) without erasing this one.
         out.append(f"{CSI}J")
         # Place the cursor in the editor.
-        cursor_row = transcript_height + len(pending_lines) + len(menu_lines) + self.editor.row
-        cursor_col = self.editor.col
+        # +1 for the box's top border: caret_row counts lines inside the box.
+        cursor_row = transcript_height + len(pending_lines) + len(menu_lines) + caret_row + 1
+        cursor_col = caret_col
         out.append(f"{CSI}{cursor_row + 1};{cursor_col + 1}H")
         self.terminal.write("".join(out))
 
@@ -2493,7 +2506,12 @@ class InteractiveApp:
             "max": "thinkingMax",
         }.get(level, "thinkingOff")
 
-    def _render_editor(self, width: int) -> List[str]:
+    def _render_editor(self, width: int) -> Tuple[List[str], int, int]:
+        """The editor box, plus the caret's position among the box's own lines.
+
+        Long lines wrap at the box width, so the caret's row is not the editor's row:
+        the return value carries where the caret actually landed.
+        """
         # The original editor is a bordered box with no prompt character; the border color
         # tracks the thinking level, and while the agent runs the top border embeds the
         # working status with its spinner (Loader frames at ~80ms).
@@ -2508,22 +2526,31 @@ class InteractiveApp:
             top = t.style("── ", fg=border_token) + t.style(text, fg=border_token) + t.style(" " + "─" * pad, fg=border_token)
         else:
             top = border
-        lines = []
         ed = self.editor
         sel = ed._sel_bounds() if ed.has_selection() else None
-        lines = []
+        lines: List[str] = []
+        caret_row, caret_col = 0, ed.col
         for i, line in enumerate(ed.lines):
-            if sel and sel[0][0] <= i <= sel[1][0]:
-                c0 = sel[0][1] if i == sel[0][0] else 0
-                c1 = sel[1][1] if i == sel[1][0] else len(line)
-                line = line[:c0] + t.bg("selectedBg", line[c0:c1]) + line[c1:]
-            if i == ed.row:
-                # Fake cursor: reverse-video the character under the caret (the original
-                # resolves its cursor marker to reverse video; an empty cell reads as a
-                # white block). The hardware cursor stays hidden.
-                line = _cursor_styled(line, ed.col)
-            lines.append(line)
-        return [top, *lines, border]
+            spans = _split_wrappable_spans(line, _visible_width, max(1, width))
+            row_base = len(lines)
+            for start, (text, span_start) in enumerate(spans):
+                end = span_start + len(text)
+                if sel and sel[0][0] <= i <= sel[1][0]:
+                    c0 = sel[0][1] if i == sel[0][0] else 0
+                    c1 = sel[1][1] if i == sel[1][0] else len(line)
+                    low, high = max(c0, span_start), min(c1, end)
+                    if high > low:
+                        text = (text[: low - span_start] + t.bg("selectedBg", text[low - span_start : high - span_start])
+                                + text[high - span_start :])
+                if i == ed.row and start == _caret_span(spans, ed.col):
+                    # Fake cursor: reverse-video the character under the caret (the original
+                    # resolves its cursor marker to reverse video; an empty cell reads as a
+                    # white block). The hardware cursor stays hidden.
+                    text = _cursor_styled(text, ed.col - span_start)
+                    caret_row, caret_col = row_base + start, ed.col - span_start
+                lines.append(text)
+        return [top, *lines, border], caret_row, caret_col
+
     def _working_status_text(self) -> str:
         # What the spinner is waiting for right now: a tool run, the request upload,
         # or the response stream. Falls back to a generic label between phases.
