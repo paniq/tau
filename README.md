@@ -123,5 +123,5 @@ src/tau/
   mcp/           MCP client: JSON-RPC, stdio and streamable-HTTP transports, config
 extensions/      hashline-edit-pro, ported from the TypeScript original
 tests/           unittest suite (see above)
-tools/           development helpers (PTY capture harness for UI testing)
+tools/           development helpers: PTY capture and the port-vs-node screen diff
 ```
