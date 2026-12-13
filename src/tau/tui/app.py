@@ -1393,91 +1393,21 @@ class TranscriptRenderer:
         return out
 
     def _render_markdown(self, text: str, width: int, fg: Optional[str] = None, italic: bool = False) -> List[List]:
-        """Lightweight markdown rendering into styled segment lines."""
-        t = self.theme
-        out: List[List] = []
-        lines = text.split("\n")
-        i = 0
-        in_code = False
-        code_lines: List[str] = []
-        code_lang: Optional[str] = None
-        while i < len(lines):
-            line = lines[i]
-            stripped = line.strip()
-            if stripped.startswith("```"):
-                if in_code:
-                    # Flush code block.
-                    if code_lang and code_lang.split()[0].lower() == "mermaid":
-                        out.extend(self._render_mermaid("\n".join(code_lines), width))
-                    else:
-                        out.extend(self._highlight_code("\n".join(code_lines), code_lang))
-                    out.append([])
-                    code_lines = []
-                    in_code = False
-                else:
-                    in_code = True
-                    code_lang = stripped[3:].strip() or None
-                i += 1
-                continue
-            if in_code:
-                code_lines.append(line)
-                i += 1
-                continue
-            if stripped.startswith("$$"):
-                from .latex import render_latex
+        """Markdown into styled segment lines (see tui/markdown.py)."""
+        from .markdown import MarkdownRenderer
 
-                if stripped.endswith("$$") and len(stripped) > 4:
-                    buf = [stripped[2:-2]]
-                    end = i + 1
-                else:
-                    buf = [stripped[2:]]
-                    end = i + 1
-                    while end < len(lines) and not lines[end].strip().endswith("$$"):
-                        buf.append(lines[end])
-                        end += 1
-                    if end < len(lines):
-                        tail = lines[end].strip()
-                        if tail != "$$":
-                            buf.append(tail[:-2])
-                        end += 1
-                rendered = render_latex("\n".join(buf), display=True)
-                if rendered is not None:
-                    out.append([(rendered, {"fg": fg})])
-                else:
-                    out.extend(self._render_markdown("\n".join(lines[i:end]), width, fg, italic))
-                i = end
-                continue
-            if not line:
-                out.append([])
-                i += 1
-                continue
-            if stripped.startswith("#"):
-                level = len(stripped) - len(stripped.lstrip("#"))
-                heading_text = stripped.lstrip("#").strip()
-                out.append([(heading_text, {"fg": fg or "mdHeading", "bold": True})])
-                i += 1
-                continue
-            if stripped.startswith(("- ", "* ")):
-                bullet = stripped[0]
-                content = stripped[2:]
-                segs = [(bullet + " ", {"fg": fg or "mdCode"})]
-                segs.extend(self._inline(content, fg, italic))
-                out.append(segs)
-                i += 1
-                continue
-            segs = self._inline(line, fg, italic)
-            out.append(segs)
-            i += 1
-        if in_code and code_lines:
-            out.extend(self._highlight_code("\n".join(code_lines), code_lang))
-            out.append([])
-        # Wrap and apply default fg.
-        result = []
-        for segs in out:
-            wrapped = _wrap_segments(segs, width)
-            for wl in wrapped:
-                result.append(self._highlight_query(wl))
-        return result
+        from .latex import render_latex
+
+        renderer = MarkdownRenderer(
+            self.theme,
+            _visible_width,
+            highlight=self._highlight_code,
+            mermaid=self._render_mermaid,
+            latex=render_latex,
+            default_fg=fg,
+        )
+        lines = renderer.render(text, width)
+        return [self._highlight_query(line) for line in lines]
 
     # Token colors for pygments-highlighted code blocks.
     _PYGMENTS_COLORS = {
@@ -1586,7 +1516,10 @@ class TranscriptRenderer:
                         lines.append([])
                     if part:
                         lines[-1].append((part, {"fg": color}))
-            return lines
+            # A trailing newline in the source lexes as an empty line; drop it.
+            while lines and not any(segment[0] for segment in lines[-1]):
+                lines.pop()
+            return lines or [[]]
         except Exception:
             return [[(line, {"fg": "mdCodeBlock"})] for line in code.split("\n")]
 
@@ -1620,6 +1553,7 @@ class TranscriptRenderer:
         return segs or [(text, {"fg": fg, "italic": italic})]
 
     def _join_line(self, segments: List) -> str:
+        """Render markdown segments to ANSI: styles, code spans, links and math."""
         if not segments:
             return ""
         out = []
@@ -1627,16 +1561,35 @@ class TranscriptRenderer:
         for text, style in segments:
             if not text:
                 continue
-            styled = t.style(
-                text,
-                fg=style.get("fg"),
-                bg=style.get("bg"),
-                bold=style.get("bold", False),
-                dim=style.get("dim", False),
-                italic=style.get("italic", False),
-            )
-            out.append(styled)
+            if style.get("code"):
+                out.append(t.style(text, fg=style.get("fg") or "mdCode"))
+            elif style.get("link"):
+                out.append(self._markdown_link(text, style["link"]))
+            elif style.get("math"):
+                from .latex import render_latex
+
+                source = style["math"]
+                rendered = render_latex(source)
+                out.append(t.style(rendered if rendered is not None else source, fg=style.get("fg")))
+            else:
+                out.append(
+                    t.style(
+                        text,
+                        fg=style.get("fg"),
+                        bg=style.get("bg"),
+                        bold=style.get("bold", False),
+                        dim=style.get("dim", False),
+                        italic=style.get("italic", False),
+                        underline=style.get("underline", False),
+                        strikethrough=style.get("strikethrough", False),
+                    )
+                )
         return "".join(out)
+
+    def _markdown_link(self, text: str, url: str) -> str:
+        t = self.theme
+        styled = t.style(text, fg="mdLink", underline=True)
+        return _osc8_link(styled, url, self.cwd)
 
 # Application ----------------------------------------------------------------
 
@@ -1977,32 +1930,46 @@ class InteractiveApp:
 
     # -- startup header & loaded resources
     def _build_startup_lines(self) -> List[str]:
-        """Port of the startup header + loaded-resources block (interactive-mode.ts)."""
+        """Port of the startup header + loaded-resources block (interactive-mode.ts).
+
+        quietStartup decides how much shows: true hides the header and the details,
+        "header" keeps the header and drops the details, false shows everything.
+        """
         t = self.theme
+        quiet = self.session.settings_manager.get("quietStartup")
+        show_header = quiet is not True
+        show_details = quiet is False
+        if not show_header and not show_details:
+            return []
+
         from .. import __version__
 
         def hint(keys: str, description: str) -> str:
             return t.style(keys, fg="dim") + t.style(f" {description}", fg="muted")
 
-        sep = t.style(" · ", fg="muted")
-        hints = sep.join([
-            hint("escape", "interrupt"),
-            hint("ctrl+c", "copy"),
-            hint("ctrl+d", "exit"),
-            hint("/", "commands"),
-            hint("!", "bash"),
-            hint("ctrl+o", "more"),
-        ])
-        top, bottom = tau_logo_lines()
-        lines = [
-            "",
-            f" {top} {t.style('v' + __version__, fg='dim')}",
-            f" {bottom} {hints}",
-            " " + t.style("Press ctrl+o to show full startup help and loaded resources.", fg="dim"),
-            "",
-            " " + t.style("Tau can explain its own features and look up its docs. Ask it how to use or extend Tau.", fg="dim"),
-            "",
-        ]
+        lines: List[str] = []
+        if show_header:
+            sep = t.style(" · ", fg="muted")
+            hints = sep.join([
+                hint("escape", "interrupt"),
+                hint("ctrl+c", "copy"),
+                hint("ctrl+d", "exit"),
+                hint("/", "commands"),
+                hint("!", "bash"),
+                hint("ctrl+o", "more"),
+            ])
+            top, bottom = tau_logo_lines()
+            lines.extend([
+                "",
+                f" {top} {t.style('v' + __version__, fg='dim')}",
+                f" {bottom} {hints}",
+                " " + t.style("Press ctrl+o to show full startup help and loaded resources.", fg="dim"),
+                "",
+                " " + t.style("Tau can explain its own features and look up its docs. Ask it how to use or extend Tau.", fg="dim"),
+                "",
+            ])
+        if not show_details:
+            return lines
 
         # [Context]: context files plus APPEND_SYSTEM.md sources.
         context_paths = [cf["path"] for cf in self.session._context_files]
@@ -2265,8 +2232,9 @@ class InteractiveApp:
         frame.extend(footer)
 
         out = [f"{CSI}H"]
-        if _kitty_support():
-            # Drop placements from the previous frame; they are re-placed below.
+        if _kitty_support() and self.renderer._placements:
+            # Drop placements from the previous frame; they are re-placed below. Only
+            # worth sending when there are any, since it is otherwise invisible noise.
             out.append("\x1b_Ga=d\x07")
         last = len(frame) - 1
         for i, line in enumerate(frame):

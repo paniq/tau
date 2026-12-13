@@ -52,7 +52,8 @@ class Theme:
         return f"\x1b[3m{text}\x1b[23m"
 
     def style(self, text: str, fg: Optional[str] = None, bg: Optional[str] = None,
-              bold: bool = False, dim: bool = False, italic: bool = False, underline: bool = False) -> str:
+              bold: bool = False, dim: bool = False, italic: bool = False, underline: bool = False,
+              strikethrough: bool = False) -> str:
         prefix = ""
         if bold:
             prefix += "\x1b[1m"
@@ -62,6 +63,8 @@ class Theme:
             prefix += "\x1b[3m"
         if underline:
             prefix += "\x1b[4m"
+        if strikethrough:
+            prefix += "\x1b[9m"
         if fg:
             rgb = self.colors.get(fg)
             if rgb and self._truecolor:
