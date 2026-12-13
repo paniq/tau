@@ -2431,11 +2431,17 @@ class InteractiveApp:
         if _kitty_support() and self.renderer._placements:
             # Drop placements from the previous frame; they are re-placed below. Only
             # worth sending when there are any, since it is otherwise invisible noise.
-            out.append("\x1b_Ga=d,d=A,q=2\x1b\\")
+            # Delete placements only (d=a): d=A would free the transmitted image
+            # data, and every redraw frame would re-place a dead image id.
+            out.append("\x1b_Ga=d,d=a,q=2\x1b\\")
         last = len(frame) - 1
         for i, line in enumerate(frame):
             if i < transcript_height:
-                for image_id, pcols, prows in self.renderer._placements.get(start + i, ()):
+                # Placement keys are transcript-relative; the viewport starts at
+                # the startup lines, so shift the lookup back by their count.
+                for image_id, pcols, prows in self.renderer._placements.get(
+                    start + i - len(self._startup_lines), ()
+                ):
                     if image_id not in self._transmitted:
                         self._transmitted.add(image_id)
                         out.append(
