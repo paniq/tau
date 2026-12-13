@@ -110,6 +110,26 @@ class PreviewFunctionTest(ExtensionTestCase):
         self.assertIn("one", result.get("diff", ""))
         self.assertEqual(self.read_file("a.txt"), "one\ntwo\n")
 
+    def test_cross_file_copy_previews_the_destination(self):
+        self.write_file("src.txt", "alpha\nmoved line\n")
+        self.write_file("dst.txt", "one\ntwo\n")
+        source_anchors = self.anchors("src.txt")
+        dest_anchors = self.anchors("dst.txt")
+        result = self.preview.copy_preview(
+            {
+                "path": "dst.txt",
+                "source_from": source_anchors[1],
+                "source_to": source_anchors[1],
+                "anchor": dest_anchors[0],
+                "direction": "after",
+            },
+            self.cwd,
+        )
+        self.assertIn("moved line", result["diff"])
+        # Neither file is touched by a preview.
+        self.assertEqual(self.read_file("src.txt"), "alpha\nmoved line\n")
+        self.assertEqual(self.read_file("dst.txt"), "one\ntwo\n")
+
     def test_registered_tools_carry_a_preview(self):
         for name in ("replace", "replace_match", "insert", "copy", "move"):
             self.assertIn("preview", self.tool(name), f"{name} should expose a preview")

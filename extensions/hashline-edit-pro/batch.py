@@ -340,7 +340,12 @@ def finish_batch(member, signal) -> None:
     # Finalize result anchors + combined diff.
     result_hashes = line_hashes(composed, paths["absolutePath"], previous={"content": base["content"], "hashes": base["hashes"], "spans": spans}, store=store)
     diff_result = gen_diff(base["content"], composed, get_diff_context_lines(), result_hashes, base["hashes"], None, spans)
+    line_numbers = list(diff_result["lineNumbers"])
     diff = diff_result["diff"]
+    # The TUI splits this header off the diff and colors it as a warning.
+    if diff:
+        diff = f"batch {member['display']}:\n{diff}"
+        line_numbers.insert(0, None)
     wanted = served_hashes_from_diff(diff)
     serve_rows(paths["mutationTargetPath"], result_hashes, split_lines(composed), wanted)
 
@@ -353,7 +358,15 @@ def finish_batch(member, signal) -> None:
     parts = [header, diff]
     if warnings:
         parts.append("\n".join(warnings))
-    return AgentToolResult(content=[TextContent(text="\n\n".join(parts))], details={"diff": diff, "batch": {"size": member["size"], "last": True}})
+    return AgentToolResult(
+        content=[TextContent(text="\n\n".join(parts))],
+        details={
+            "diff": diff,
+            "diffLineNumbers": line_numbers,
+            "warnings": warnings or None,
+            "batch": {"size": member["size"], "last": True},
+        },
+    )
 
 
 def _discard(state) -> None:

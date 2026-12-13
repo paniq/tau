@@ -126,11 +126,17 @@ def insert_preview(params, cwd, signal=None) -> dict:
     except Exception as error:
         return _failure(error)
 
-
 def _transfer_preview(kind, params, cwd, signal=None) -> dict:
+    """Preview a copy/move. Cross-file transfers show the destination change."""
     try:
-        from .tools.copy_move import _build_single_file_edit, _parse_transfer_anchors, _same_path
+        from .tools.copy_move import (
+            _build_cross_edits,
+            _build_single_file_edit,
+            _parse_transfer_anchors,
+            _same_path,
+        )
         from .edit_common import resolve_edit_target
+        from .paths import to_display_path
 
         canonical = norm_req(params)
         assert_transfer_req(canonical)
@@ -141,9 +147,17 @@ def _transfer_preview(kind, params, cwd, signal=None) -> dict:
             norm = _preload(source, cwd, signal)
             edit = _build_single_file_edit(kind, refs, norm, source)
             return _pipe_preview(exec_pipeline(source, edit, cwd, {"signal": signal, "noPersist": True}))
-        # Cross-file transfers touch two files; the reference previews them too, but the
-        # port's cross-file commit is a separate path, so stay quiet rather than guess.
-        return {}
+
+        source_norm = _preload(source, cwd, signal)
+        dest_norm = _preload(destination, cwd, signal)
+        source_display = to_display_path(cwd, source)
+        dest_display = to_display_path(cwd, destination)
+        destination_edit, _source_edit = _build_cross_edits(
+            kind, refs, source_norm, dest_norm, source_display, dest_display
+        )
+        return _pipe_preview(
+            exec_pipeline(destination, destination_edit, cwd, {"signal": signal, "noPersist": True})
+        )
     except Exception as error:
         return _failure(error)
 

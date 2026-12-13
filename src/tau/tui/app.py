@@ -359,20 +359,10 @@ class KeyParser:
         if ord(ch) < 32:
             self.buffer = buf[1:]
             return ("ctrl+" + chr(ord(ch) + 96), {})
-        # Printable: consume a full UTF-8 sequence.
-        length = self._utf8_len(ch)
-        self.buffer = buf[length:]
-        return ("char", {"char": buf[:length]})
-
-    def _utf8_len(self, ch: str) -> int:
-        code = ord(ch)
-        if code < 0x80:
-            return 1
-        if code < 0xE0:
-            return 2
-        if code < 0xF0:
-            return 3
-        return 4
+        # Printable: the caller decodes UTF-8 before feeding, so one code point is one
+        # character here. Counting bytes would swallow the characters that follow.
+        self.buffer = buf[1:]
+        return ("char", {"char": ch})
 
     def _parse_csi(self, buf: str) -> Optional[Tuple[str, dict]]:
         # buf starts with ESC [ or ESC O

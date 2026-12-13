@@ -475,5 +475,63 @@ class HashStoreTest(ExtensionTestCase):
             store._snapshot_cache.clear()
         restarted = [line.split("│", 1)[0] for line in self.text_of(read("t4", {"path": "a.txt"}, ctx=self.ctx())).split("\n")]
         self.assertEqual(restarted, after)
+
+
+class AnchorUniquenessTest(ExtensionTestCase):
+    """Anchors are the edit API; a collision would silently target the wrong line."""
+
+    def setUp(self):
+        super().setUp()
+        self.read = self.tool("read")["execute"]
+
+    def anchors_of(self, name):
+        text = self.text_of(self.read("t", {"path": name}, ctx=self.ctx()))
+        return [line.split("│", 1)[0] for line in text.split("\n") if "│" in line]
+
+    def test_duplicate_lines_in_one_file_get_distinct_anchors(self):
+        self.write_file("dup.txt", "\n".join(["same"] * 200) + "\n")
+        anchors = self.anchors_of("dup.txt")
+        self.assertEqual(len(anchors), 200)
+        self.assertEqual(len(set(anchors)), 200)
+
+    def test_the_same_line_in_many_files_stays_unique(self):
+        for index in range(20):
+            self.write_file(f"f{index:02d}.txt", "shared line\n" * 5)
+        seen = set()
+        for index in range(20):
+            for anchor in self.anchors_of(f"f{index:02d}.txt"):
+                self.assertNotIn(anchor, seen, "an anchor was reused across files")
+                seen.add(anchor)
+
+    def test_anchors_stay_unique_across_a_run_of_edits(self):
+        self.write_file("run.txt", "\n".join(f"line {i}" for i in range(60)) + "\n")
+        anchors = self.anchors_of("run.txt")
+        for index in range(0, 60, 7):
+            self.tool("replace")["execute"](
+                f"e{index}",
+                {
+                    "path": "run.txt",
+                    "remove_from": anchors[index],
+                    "remove_to": anchors[index],
+                    "text": f"edited {index}",
+                },
+                ctx=self.ctx(),
+            )
+        after = self.anchors_of("run.txt")
+        self.assertEqual(len(after), 60)
+        self.assertEqual(len(set(after)), 60)
+        # Untouched lines keep their anchor.
+        for index in range(60):
+            if index % 7:
+                self.assertEqual(after[index], anchors[index])
+
+    def test_every_anchor_is_a_valid_table_entry(self):
+        from hashline_under_test.hashline import alphabet
+
+        self.write_file("valid.txt", "a\nb\nc\n")
+        for anchor in self.anchors_of("valid.txt"):
+            self.assertRegex(anchor, r"^[a-z]{5}$")
+            table = alphabet._load_table()
+            self.assertIn(anchor, table)
 if __name__ == "__main__":
     unittest.main()

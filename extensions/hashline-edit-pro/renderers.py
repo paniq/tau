@@ -34,7 +34,18 @@ def _result_text(result) -> str:
                 texts.append(text)
     return "\n".join(texts)
 
+_BATCH_HEADER_RE = re.compile(r"^batch \d+:\n")
 
+
+def _split_batch_header(diff, line_numbers):
+    """Split the "batch N:" line a batched diff carries off its body."""
+    if not diff:
+        return None, diff, line_numbers
+    match = _BATCH_HEADER_RE.match(diff)
+    if match is None:
+        return None, diff, line_numbers
+    rest = line_numbers[1:] if line_numbers else line_numbers
+    return match.group(0).rstrip("\n"), diff[match.end() :], rest
 def _color_diff_line(line: str, theme) -> str:
     without = _GUTTER_RE.sub("", line)
     if without.startswith("+") and not without.startswith("+++"):
@@ -121,13 +132,22 @@ def render_edit_result(result, theme, options) -> list:
             lines.append("")
             lines.append(theme.fg("error", text))
         return lines
-
     details = _get_field(result, "details") or {}
+
+    batch = _get_field(details, "batch")
+    if batch is not None and not _get_field(batch, "last", True):
+        # A member whose turn in the batch has not come yet.
+        batch_id = _get_field(batch, "id")
+        if batch_id is not None:
+            return [theme.fg("warning", f"In batch {batch_id} (queued)")]
     diff = details.get("diff") if isinstance(details, dict) else getattr(details, "diff", None)
     warnings = details.get("warnings") if isinstance(details, dict) else getattr(details, "warnings", None)
     line_numbers = (
         details.get("diffLineNumbers") if isinstance(details, dict) else getattr(details, "diffLineNumbers", None)
     )
+    header, diff, line_numbers = _split_batch_header(diff, line_numbers)
+    if header is not None:
+        lines.append(theme.fg("warning", header))
     if diff and line_numbers:
         diff = with_line_numbers(diff, line_numbers)
     if diff:
@@ -135,7 +155,11 @@ def render_edit_result(result, theme, options) -> list:
         max_lines = 40 if expanded else RESULT_PREVIEW_LINES
         shown = [_color_diff_line(line, theme) for line in diff_lines[:max_lines]]
         if len(diff_lines) > max_lines:
-            shown.append(theme.fg("muted", f"... {len(diff_lines) - max_lines} more diff lines"))
+            shown.append(
+                theme.fg("muted", f"... {len(diff_lines) - max_lines} more diff lines (")
+                + theme.fg("dim", "ctrl+o")
+                + theme.fg("muted", " to expand)")
+            )
         lines.extend(shown)
 
     if warnings:

@@ -137,6 +137,19 @@ class EditResultTest(ExtensionTestCase):
     def test_empty_result_renders_nothing(self):
         self.assertEqual(self.renderers.render_edit_result(text_result(""), self.theme, {}), [])
 
+    def test_queued_batch_member_says_so(self):
+        result = text_result("[batch 1] edit 1/3 queued.", {"batch": {"id": 1, "size": 3, "last": False}})
+        lines = self.plain(self.renderers.render_edit_result(result, self.theme, {}))
+        self.assertEqual(lines, ["In batch 1 (queued)"])
+
+    def test_last_batch_member_renders_its_diff(self):
+        result = text_result(
+            "[batch 1: 2 edit(s) applied as one]\n  abcde│one",
+            {"diff": "  abcde│one", "diffLineNumbers": [1], "batch": {"size": 2, "last": True}},
+        )
+        lines = self.plain(self.renderers.render_edit_result(result, self.theme, {}))
+        self.assertEqual(lines, ["1 │   abcde│one"])
+
 
 class ReadAndGrepResultTest(ExtensionTestCase):
     def setUp(self):
