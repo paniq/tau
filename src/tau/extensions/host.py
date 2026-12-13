@@ -130,8 +130,10 @@ class ExtensionHost:
             "preview": _field(defn, "preview", "preview_fn"),
         }
         snippet = _field(defn, "promptSnippet", "prompt_snippet")
-        guidelines = _field(defn, "promptGuidelines", "prompt_guidelines")
-        self.session.register_tool(tool, snippet, guidelines)
+        # pi-shaped system prompt: extensions contribute snippets, not guideline bullets.
+        # The hashline rules block measured as the main suppressor of reasoning on the
+        # current server (pi's prompt with those rules drops 8/10 -> 2/10).
+        self.session.register_tool(tool, snippet, None)
 
         default_active = _field(defn, "defaultActive", "default_active", default=True)
         if default_active:
