@@ -28,6 +28,7 @@ import tty
 import time
 from typing import List, Optional, Tuple
 
+from .markdown import _split_wrappable
 from .theme import Theme, load_theme, visible_width
 from .tree import TreeSelector
 
@@ -201,7 +202,8 @@ _OVERLAY_TITLES = {
     "thinking": {"title": "Thinking Level",
                  "subtitle": "Shift+Tab cycles thinking levels in-session",
                  "hint": "  Enter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel"},
-    "settings": {"title": "Settings", "hint": "  Enter to change · Escape/Ctrl+C to cancel"},
+    "settings": {"title": "Settings",
+                 "hint": "  Type to search · enter/space to change · escape/ctrl+c to cancel"},
     "trust": {"title": "Project trust", "hint": "  Enter to choose · Escape/Ctrl+C to cancel"},
     "sessions": {"title": "Resume session", "hint": "  type to filter · Enter to resume · Escape/Ctrl+C to cancel"},
 }
@@ -3074,6 +3076,42 @@ class InteractiveApp:
         lines.append(border)
         return lines
 
+
+
+    def _settings_items(self) -> List[Tuple]:
+        """The settings the port has, with the reference's labels and descriptions.
+
+        (label, action, current, spans, description, value)
+        """
+        sm = self.session.settings_manager
+        rows = [
+            ("Auto-compact", ("compaction",), sm.compaction_enabled(),
+             "Automatically compact context when it gets too large",
+             "true" if sm.compaction_enabled() else "false"),
+            ("Auto-resize images", ("autoresize",), bool((sm.get("images") or {}).get("autoResize", True)),
+             "Resize large images to 2000x2000 max for better model compatibility",
+             "true" if (sm.get("images") or {}).get("autoResize", True) else "false"),
+            ("Show hardware cursor", ("hwcursor",), sm.show_hardware_cursor(),
+             "Use the terminal cursor instead of Tau's drawn cursor",
+             "true" if sm.show_hardware_cursor() else "false"),
+            ("Editor padding", ("padding",), None,
+             "Horizontal padding for input editor (0-3)", str(sm.get_editor_padding_x())),
+            ("Hide thinking", ("hideThinking",), bool(sm.get("hideThinkingBlock", False)),
+             "Hide thinking blocks in assistant responses",
+             "true" if sm.get("hideThinkingBlock", False) else "false"),
+            ("Quiet startup", ("quiet",), sm.get("quietStartup", False),
+             "Disable verbose printing at startup (header: keep only the startup header)",
+             str(sm.get("quietStartup", False)).lower()),
+            ("Theme", ("theme",), None, "Color theme for the interface", sm.get_theme()),
+        ]
+        query = self._overlay_filter.lower()
+        items = []
+        for label, action, current, description, value in rows:
+            if query and query not in f"{label} {value}".lower():
+                continue
+            items.append((label, action, current, None, description, value))
+        return items
+
     def _open_overlay(self, kind: str):
         if kind == "thinking":
             levels = self.session.get_available_thinking_levels()
@@ -3098,14 +3136,7 @@ class InteractiveApp:
                 ("Do not trust this project", False, current is False),
             ]
         elif kind == "settings":
-            sm = self.session.settings_manager
-            items = [
-                (f"theme: {sm.get_theme()}", ("theme",), False),
-                (f"editor padding: {sm.get_editor_padding_x()}", ("padding",), False),
-                (f"hardware cursor: {'on' if sm.show_hardware_cursor() else 'off'}", ("hwcursor",), False),
-                (f"quiet startup: {'on' if sm.get('quietStartup', False) else 'off'}", ("quiet",), False),
-                (f"compaction: {'on' if sm.compaction_enabled() else 'off'}", ("compaction",), False),
-            ]
+            items = self._settings_items()
         elif kind == "tree":
             self._open_tree_overlay()
             return
@@ -3167,7 +3198,7 @@ class InteractiveApp:
     def _overlay_key(self, key: str, info: dict):
         overlay = self.overlay
         items = overlay["items"]
-        if overlay["kind"] in ("sessions", "model", "thinking"):
+        if overlay["kind"] in ("sessions", "model", "thinking", "settings"):
             if key == "char":
                 self._overlay_filter += info.get("char", "")
                 self._open_overlay(overlay["kind"])
@@ -3309,6 +3340,14 @@ class InteractiveApp:
             sm.set("quietStartup", not sm.get("quietStartup", False))
         elif action == "compaction":
             sm.set_nested("compaction", "enabled", not sm.compaction_enabled())
+        elif action == "hideThinking":
+            self.hide_thinking = not self.hide_thinking
+            sm.set("hideThinkingBlock", self.hide_thinking)
+            self.renderer.hide_thinking = self.hide_thinking
+        elif action == "autoresize":
+            images = dict(sm.get("images") or {})
+            images["autoResize"] = not bool(images.get("autoResize", True))
+            sm.set("images", images)
         self._mark_dirty()
 
     def _cycle_thinking(self):
@@ -3344,10 +3383,12 @@ class InteractiveApp:
         end = min(start + visible, len(items))
 
         body: List[str] = []
-        if kind in ("model", "thinking", "sessions"):
+        if kind in ("model", "thinking", "sessions", "settings"):
             body.append(t.style(">", fg="accent") + self._overlay_filter)
             body.append("")
-        if kind in ("thinking", "settings"):
+        if kind == "settings":
+            body.extend(self._settings_rows(items, selected, start, end, width))
+        elif kind == "thinking":
             # SelectList's two-column layout: a label column sized to the widest entry,
             # then the description in muted text.
             primary = self._select_column_width([item for item in items], width)
@@ -3379,6 +3420,29 @@ class InteractiveApp:
                 body.append(t.style(f"  Model Name: {name}", fg="muted"))
 
         return self._overlay_chrome(width, body, **_OVERLAY_TITLES.get(kind, {}))
+
+    # SettingsList layout (tau-tui components/settings-list.ts): a label column sized to
+    # the widest label, the value after it, then the selected row's description.
+    SETTINGS_LABEL_WIDTH = 36
+
+    def _settings_rows(self, items: List[Tuple], selected: int, start: int, end: int, width: int) -> List[str]:
+        t = self.theme
+        label_width = min(self.SETTINGS_LABEL_WIDTH, max((_visible_width(item[0]) for item in items), default=0))
+        rows: List[str] = []
+        for i in range(start, end):
+            label, _action, _current, _spans, _description, value = items[i]
+            is_selected = i == selected
+            prefix = t.fg("accent", "→ ") if is_selected else "  "
+            padded = label + " " * max(0, label_width - _visible_width(label))
+            label_text = t.fg("accent", padded) if is_selected else padded
+            value_text = t.fg("accent", value) if is_selected else t.fg("muted", value)
+            rows.append(prefix + label_text + "  " + value_text)
+        description = items[selected][4] if selected < len(items) else ""
+        if description:
+            rows.append("")
+            for line in _split_wrappable(description, _visible_width, max(1, width - 4)):
+                rows.append(t.style("  " + line, fg="dim"))
+        return rows
 
     # SelectList column layout (tau-tui components/select-list.ts).
     PRIMARY_COLUMN_GAP = 2
