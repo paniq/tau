@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tau"
 version = "0.1"
-description = "Python port of the Tau coding agent"
+description = "LR's personal agent harness"
 requires-python = ">=3.12"
 dependencies = []
 
