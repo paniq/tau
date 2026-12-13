@@ -1079,15 +1079,16 @@ class Editor:
 
 
 class TranscriptRenderer:
-    def __init__(self, theme: Theme, hide_thinking: bool):
+    def __init__(self, theme: Theme, show_thinking: bool = True):
         self.theme = theme
-        self.hide_thinking = hide_thinking
+        self.show_thinking = show_thinking
         self._hidden_thinking_label = "Thinking..."
         self._results_by_id: dict = {}
         # Live edit previews and the ids of tool calls still running; the app owns both
         # and hands over the same objects so a preview landing repaints the block.
         self.previews: dict = {}
         self.running_calls: set = set()
+        # Per-run clicks: whether that one thinking run is shown, keyed (message, run).
         self._thinking_overrides: dict = {}
         self._meta: List[Optional[dict]] = []
         self.cwd = os.getcwd()
@@ -1242,9 +1243,9 @@ class TranscriptRenderer:
                     continue
                 current_run = run_index
                 run_index += 1
-                hidden = self._thinking_overrides.get((msg_index, current_run), self.hide_thinking)
+                shown = self._thinking_overrides.get((msg_index, current_run), self.show_thinking)
                 meta = {"kind": "thinking", "msg": msg_index, "run": current_run}
-                if hidden:
+                if not shown:
                     # Hidden run: an italic label line (hiddenThinkingLabel default "Thinking...").
                     add_spacer_if_needed()
                     label = self.theme.italic(self.theme.fg("thinkingText", self._hidden_thinking_label))
@@ -1927,14 +1928,14 @@ def format_tokens(count: int) -> str:
 
 
 class InteractiveApp:
-    def __init__(self, session, theme_name: str = "dark", hide_thinking: bool = False):
+    def __init__(self, session, theme_name: str = "dark", show_thinking: bool = True):
         self.session = session
         self.theme = load_theme(theme_name)
-        self.hide_thinking = hide_thinking
+        self.show_thinking = show_thinking
         self.terminal = Terminal()
         self.editor = Editor()
         self.parser = KeyParser()
-        self.renderer = TranscriptRenderer(self.theme, hide_thinking)
+        self.renderer = TranscriptRenderer(self.theme, show_thinking)
         self.renderer.extension_host = getattr(self.session, "extension_host", None)
         # Live edit previews and in-flight tool calls, shared with the transcript renderer.
         self.previews: dict = {}
@@ -2965,8 +2966,8 @@ class InteractiveApp:
                 meta = self.renderer._meta[line] if 0 <= line < len(self.renderer._meta) else None
                 if meta and meta.get("kind") == "thinking":
                     run_key = (meta["msg"], meta["run"])
-                    current = self.renderer._thinking_overrides.get(run_key, self.hide_thinking)
-                    self.renderer._thinking_overrides[run_key] = not current
+                    shown = self.renderer._thinking_overrides.get(run_key, self.show_thinking)
+                    self.renderer._thinking_overrides[run_key] = not shown
                     self._refresh_transcript()
                 abs_line = self._last_start + row
                 col = info.get("col", 1) - 1
@@ -3424,9 +3425,9 @@ class InteractiveApp:
              "true" if sm.show_hardware_cursor() else "false"),
             ("Editor padding", ("padding",), None,
              "Horizontal padding for input editor (0-3)", str(sm.get_editor_padding_x())),
-            ("Hide thinking", ("hideThinking",), bool(sm.get("hideThinkingBlock", False)),
-             "Hide thinking blocks in assistant responses",
-             "true" if sm.get("hideThinkingBlock", False) else "false"),
+            ("Show thinking", ("showThinking",), bool(sm.show_thinking_block()),
+             "Show thinking blocks in assistant responses",
+             "true" if sm.show_thinking_block() else "false"),
             ("Quiet startup", ("quiet",), sm.get("quietStartup", False),
              "Disable verbose printing at startup (header: keep only the startup header)",
              str(sm.get("quietStartup", False)).lower()),
@@ -3668,10 +3669,10 @@ class InteractiveApp:
             sm.set("quietStartup", not sm.get("quietStartup", False))
         elif action == "compaction":
             sm.set_nested("compaction", "enabled", not sm.compaction_enabled())
-        elif action == "hideThinking":
-            self.hide_thinking = not self.hide_thinking
-            sm.set("hideThinkingBlock", self.hide_thinking)
-            self.renderer.hide_thinking = self.hide_thinking
+        elif action == "showThinking":
+            self.show_thinking = not self.show_thinking
+            sm.set("showThinkingBlock", self.show_thinking)
+            self.renderer.show_thinking = self.show_thinking
             # Per-run clicks are individual choices; the global switch overrides them.
             self.renderer._thinking_overrides.clear()
         elif action == "autoresize":

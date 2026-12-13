@@ -43,7 +43,7 @@ def session_messages(tool_result=None):
 
 class MetaAlignmentTest(unittest.TestCase):
     def setUp(self):
-        self.renderer = TranscriptRenderer(load_theme("dark"), True)
+        self.renderer = TranscriptRenderer(load_theme("dark"), show_thinking=False)
 
     def thinking_line(self, lines):
         for index, line in enumerate(plain(lines)):
@@ -83,17 +83,45 @@ class MetaAlignmentTest(unittest.TestCase):
         self.assertEqual(self.renderer._meta[index], {"kind": "thinking", "msg": 3, "run": 0})
 
 
-class HideThinkingSettingTest(unittest.TestCase):
+class ThinkingSettingMigrationTest(unittest.TestCase):
+    """`hideThinkingBlock` became `showThinkingBlock`; an existing file keeps its meaning."""
+
+    def load(self, contents):
+        handle, path = tempfile.mkstemp(suffix=".json")
+        os.close(handle)
+        with open(path, "w", encoding="utf-8") as stream:
+            stream.write(contents)
+        self.addCleanup(os.unlink, path)
+        return SettingsManager(path)
+
+    def test_the_old_key_inverts_into_the_new_one(self):
+        settings = self.load('{"hideThinkingBlock": true}')
+        self.assertFalse(settings.show_thinking_block())
+        self.assertNotIn("hideThinkingBlock", settings.raw)
+
+    def test_hiding_nothing_shows_thinking(self):
+        self.assertTrue(self.load('{"hideThinkingBlock": false}').show_thinking_block())
+
+    def test_thinking_shows_by_default(self):
+        self.assertTrue(self.load("{}").show_thinking_block())
+        self.assertTrue(self.load("{ not json").show_thinking_block())
+
+    def test_the_new_key_wins_when_both_are_present(self):
+        settings = self.load('{"hideThinkingBlock": true, "showThinkingBlock": true}')
+        self.assertTrue(settings.show_thinking_block())
+
+
+class ShowThinkingSettingTest(unittest.TestCase):
     def setUp(self):
         handle, self.path = tempfile.mkstemp(suffix=".json")
         os.close(handle)
         with open(self.path, "w", encoding="utf-8") as stream:
-            stream.write('{"hideThinkingBlock": false}')
+            stream.write('{"showThinkingBlock": true}')
         self.settings = SettingsManager(self.path)
         self.app = SimpleNamespace(
             session=SimpleNamespace(settings_manager=self.settings),
-            renderer=TranscriptRenderer(load_theme("dark"), False),
-            hide_thinking=False,
+            renderer=TranscriptRenderer(load_theme("dark")),
+            show_thinking=True,
             _transcript_stale=False,
             dirty=0,
         )
@@ -104,13 +132,13 @@ class HideThinkingSettingTest(unittest.TestCase):
         os.unlink(self.path)
 
     def toggle(self):
-        InteractiveApp._settings_action(self.app, "hideThinking")
+        InteractiveApp._settings_action(self.app, "showThinking")
 
     def test_toggle_persists_and_reaches_the_renderer(self):
         self.toggle()
-        self.assertTrue(self.settings.get("hideThinkingBlock"))
-        self.assertTrue(self.app.renderer.hide_thinking)
-        self.assertEqual(self.settings.hide_thinking_block(), True)
+        self.assertFalse(self.settings.get("showThinkingBlock"))
+        self.assertFalse(self.app.renderer.show_thinking)
+        self.assertEqual(self.settings.show_thinking_block(), False)
 
     def test_toggle_marks_the_transcript_for_a_rebuild(self):
         self.toggle()
@@ -124,17 +152,17 @@ class HideThinkingSettingTest(unittest.TestCase):
 
 class ThinkingRenderTest(unittest.TestCase):
     def test_hidden_run_renders_one_label_per_block(self):
-        renderer = TranscriptRenderer(load_theme("dark"), True)
+        renderer = TranscriptRenderer(load_theme("dark"), show_thinking=False)
         lines = plain(renderer.render_messages(session_messages(), 80, False))
         self.assertEqual(sum("Thinking..." in line for line in lines), 1)
 
     def test_shown_run_renders_the_thinking_text(self):
-        renderer = TranscriptRenderer(load_theme("dark"), False)
+        renderer = TranscriptRenderer(load_theme("dark"))
         lines = plain(renderer.render_messages(session_messages(), 80, False))
         self.assertTrue(any("Let me list the directory." in line for line in lines))
 
     def test_text_after_thinking_still_renders(self):
-        renderer = TranscriptRenderer(load_theme("dark"), True)
+        renderer = TranscriptRenderer(load_theme("dark"), show_thinking=False)
         messages = [AssistantMessage(
             content=[ThinkingContent(thinking="weighing the options"), TextContent(text="the answer")],
             stop_reason="stop")]
@@ -146,16 +174,16 @@ class ThinkingRenderTest(unittest.TestCase):
         # The shown text has to look like the hidden label: thinking colour, italic.
         theme = load_theme("dark")
         red, green, blue = theme.colors["thinkingText"]
-        renderer = TranscriptRenderer(theme, False)
+        renderer = TranscriptRenderer(theme)
         lines = renderer.render_messages(session_messages(), 80, False)
         thinking = [line for line in lines if "Let me list the directory." in line][0]
         self.assertIn("\x1b[3m", thinking)
         self.assertIn(f"\x1b[38;2;{red};{green};{blue}m", thinking)
-        label = TranscriptRenderer(theme, True).render_messages(session_messages(), 80, False)
+        label = TranscriptRenderer(theme, show_thinking=False).render_messages(session_messages(), 80, False)
         self.assertIn(f"\x1b[38;2;{red};{green};{blue}m", [line for line in label if "Thinking..." in line][0])
 
     def test_ordinary_assistant_text_is_left_unstyled(self):
-        renderer = TranscriptRenderer(load_theme("dark"), False)
+        renderer = TranscriptRenderer(load_theme("dark"))
         lines = renderer.render_messages(
             [AssistantMessage(content=[TextContent(text="plain prose")], stop_reason="stop")], 80, False)
         prose = [line for line in lines if "plain prose" in line][0]

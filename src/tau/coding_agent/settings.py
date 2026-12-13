@@ -15,7 +15,7 @@ DEFAULTS = {
     "theme": "dark",
     "tuiMode": "fullscreen",
     "compaction": {"enabled": True},
-    "hideThinkingBlock": False,
+    "showThinkingBlock": True,
     "images": {"autoResize": True},
     "defaultProvider": None,
     "defaultModel": None,
@@ -38,10 +38,22 @@ class SettingsManager:
             parsed = json.loads(content)
             if isinstance(parsed, dict):
                 self._settings.update(parsed)
+                self._migrate_thinking_key(parsed)
         except FileNotFoundError:
             pass
         except (OSError, json.JSONDecodeError):
             pass
+
+    def _migrate_thinking_key(self, parsed: dict) -> None:
+        """`hideThinkingBlock` became `showThinkingBlock`; the old file decides the new one.
+
+        The old key is dropped so the next save writes only the new one.
+        """
+        if "hideThinkingBlock" not in parsed:
+            return
+        self._settings.pop("hideThinkingBlock", None)
+        if "showThinkingBlock" not in parsed:
+            self._settings["showThinkingBlock"] = not bool(parsed["hideThinkingBlock"])
 
     def get(self, key: str, default: Any = None):
         value = self._settings.get(key, default)
@@ -67,8 +79,8 @@ class SettingsManager:
         compaction = self._settings.get("compaction") or {}
         return bool(compaction.get("enabled", True))
 
-    def hide_thinking_block(self) -> bool:
-        return bool(self._settings.get("hideThinkingBlock", False))
+    def show_thinking_block(self) -> bool:
+        return bool(self._settings.get("showThinkingBlock", True))
 
     def images_auto_resize(self) -> bool:
         images = self._settings.get("images") or {}

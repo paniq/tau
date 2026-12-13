@@ -253,8 +253,8 @@ def _run_interactive(session, settings_manager, initial_message, remaining_messa
     from ..tui.app import InteractiveApp
 
     theme_name = settings_manager.get_theme() or "dark"
-    hide_thinking = settings_manager.hide_thinking_block()
-    app = InteractiveApp(session, theme_name=theme_name, hide_thinking=hide_thinking)
+    show_thinking = settings_manager.show_thinking_block()
+    app = InteractiveApp(session, theme_name=theme_name, show_thinking=show_thinking)
 
     if getattr(session, "extension_host", None) is not None:
         session.extension_host.attach_app(app)
