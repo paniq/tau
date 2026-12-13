@@ -9,6 +9,10 @@ description = "Python port of the Tau coding agent"
 requires-python = ">=3.12"
 dependencies = []
 
+[project.optional-dependencies]
+# Development only; the runtime stays standard library.
+dev = ["ruff"]
+
 [project.scripts]
 tau = "tau.coding_agent.cli_entry:main"
 
@@ -17,3 +21,23 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "tau.coding_agent" = ["theme/*.json", "assets/*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+# The rules that catch real mistakes: undefined names, bad comparisons, bugbear.
+select = ["F", "E9", "B"]
+ignore = [
+    "B904",  # raise ... from err: the ported code re-raises deliberately
+    "B905",  # zip() without strict: lengths are known at the call sites
+    # Several modules import a name to re-export it for their neighbours; autofix
+    # cannot see that and breaks the import chain.
+    "F401",
+    "F841",  # assigned-but-unused locals left over from the port
+    "B007",  # loop variables kept for readability where the index matters
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B017"]  # assertRaises(Exception) is how the tool errors are checked

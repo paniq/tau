@@ -87,9 +87,21 @@ Standard library only, no test dependencies:
 ```
 
 The suite covers the hashline-edit-pro extension (anchor assignment, edit application,
-every tool end to end against temporary files, the TUI renderers) and the session tree
-layout. Extension tests point `TAU_HASHLINE_DIR` at a temporary directory, so they never
-touch `~/.config`.
+every tool end to end against temporary files, the renderers, batching, the write hook
+and model gating), the session tree, the session store, the TUI editor and key decoder,
+tool output limits, MCP framing and config, and the extension runtime. Extension tests
+point `TAU_HASHLINE_DIR` at a temporary directory and the session tests point
+`TAU_CODING_AGENT_DIR` at one too, so neither touches your real state.
+
+Linting is optional and dev-only:
+
+```bash
+.venv/bin/ruff check src extensions tests
+```
+
+The configuration in `pyproject.toml` selects the rules that catch real mistakes
+(undefined names, syntax errors, bugbear) and skips the style rules the ported code
+does not follow.
 
 ## Layout
 

@@ -20,7 +20,7 @@ import json
 import os
 import threading
 import time
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 from ..mcp import (
     McpClient,
@@ -41,6 +41,9 @@ from ..mcp.config import get_mcp_tool_exposure
 from ..mcp.model_content import save_to_temp_file
 from ..mcp.transports.streamable_http import McpAuthRequiredError, McpHttpError
 from .config import CONFIG_DIR_NAME, VERSION, get_agent_dir
+
+if TYPE_CHECKING:  # pragma: no cover - annotation only
+    from ..agent_core.agent_loop import AgentTool
 from .config_values import resolve_config_value_or_throw
 from .tool_search import (
     TOOL_SEARCH_PROMPT_SNIPPET,
@@ -727,7 +730,6 @@ class McpManager:
                 state.ready.wait(min(remaining, 0.2))
     def format_status(self) -> str:
         """Port of the `/mcp` plain status output."""
-        from .config import get_agent_dir
 
         if not self.servers and not self.config_errors:
             return f"No MCP servers configured. Add them to {os.path.realpath(get_agent_dir())}/mcp.json or .tau/mcp.json."

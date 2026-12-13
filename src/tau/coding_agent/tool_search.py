@@ -13,8 +13,11 @@ import math
 import re
 import unicodedata
 from collections import Counter
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 from urllib.parse import unquote
+
+if TYPE_CHECKING:  # pragma: no cover - annotation only
+    from ..agent_core.agent_loop import AgentTool
 
 TOOL_SEARCH_TOOL_NAME = "tool_search"
 DEFAULT_TOOL_SEARCH_LIMIT = 8

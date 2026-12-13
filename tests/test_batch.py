@@ -48,8 +48,8 @@ class BatchTest(ExtensionTestCase):
             ]
         )
         self.batch.plan_assistant_message(message, self.cwd)
-        first = self.replace("c1", message["content"][0]["arguments"], ctx=self.ctx())
-        second = self.replace("c2", message["content"][1]["arguments"], ctx=self.ctx())
+        self.replace("c1", message["content"][0]["arguments"], ctx=self.ctx())
+        self.replace("c2", message["content"][1]["arguments"], ctx=self.ctx())
         self.assertEqual(self.read_file("a.txt"), "ONE\ntwo\nTHREE\n")
         # One undo reverts the whole batch.
         self.text_of(self.undo("t3", {"path": "a.txt"}, ctx=self.ctx()))

@@ -383,14 +383,20 @@ def gen_diff(old_content, new_content, context_lines=2, new_content_hashes=None,
                     break
                 em.emit_row(" ", new_lines[idx], effective_new_hashes[idx], idx + 1)
             return
-        head = new_lines[start : start + context_lines]
-        tail = new_lines[end - context_lines : end]
-        for idx in range(start, start + context_lines):
+        # A blank line at either boundary counts as one extra context line, so a big
+        # gap does not collapse straight through an empty line (genSpanDiff's rule).
+        head_count = context_lines
+        tail_count = context_lines
+        if context_lines > 0 and length - head_count > tail_count and is_blank_line(new_lines[start + head_count - 1]):
+            head_count += 1
+        if context_lines > 0 and length - tail_count > head_count and is_blank_line(new_lines[end - tail_count]):
+            tail_count += 1
+        for idx in range(start, start + head_count):
             if em.stopped:
                 break
             em.emit_row(" ", new_lines[idx], effective_new_hashes[idx], idx + 1)
         em.emit_plain(" ...", None)
-        for idx in range(end - context_lines, end):
+        for idx in range(end - tail_count, end):
             if em.stopped:
                 break
             em.emit_row(" ", new_lines[idx], effective_new_hashes[idx], idx + 1)

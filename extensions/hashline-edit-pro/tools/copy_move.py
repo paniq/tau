@@ -198,18 +198,6 @@ def _same_path(a, b):
     return os.path.realpath(a) == os.path.realpath(b)
 
 
-def _resolve(path):
-    from ..fs_write import resolve_in_cwd
-
-    return resolve_in_cwd(path, os.getcwd())["resolved"]
-
-
-def _absolute(path):
-    import os
-
-    return os.path.realpath(path)
-
-
 def reg_copy(api, flags=None):
     return _make_execute("copy", flags or DEFAULT_EDIT_FLAGS)
 

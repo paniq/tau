@@ -195,17 +195,7 @@ def _format_gutter(n: int, width: int) -> str:
 def _blank_gutter(width: int) -> str:
     return " " * width + " │ "
 
-def with_line_numbers(text: str, numbers) -> str:
-    """Prefix each line with its line-number gutter; entries that are None stay blank."""
-    lines = text.split("\n")
-    numbers = list(numbers or [])
-    maximum = max((n for n in numbers if n is not None), default=0)
-    width = gutter_width(maximum, len(lines))
-    out = []
-    for index, line in enumerate(lines):
-        number = numbers[index] if index < len(numbers) else None
-        out.append((_format_gutter(number, width) if number is not None else _blank_gutter(width)) + line)
-    return "\n".join(out)
+
 def numbered_read(text: str, offset: int) -> str:
     lines = text.split("\n")
     hash_lines = sum(1 for line in lines if is_hash_row(line))
