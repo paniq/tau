@@ -950,7 +950,8 @@ class TreeSelector:
         self.tree.on_copy = self._copy
         self.tree.on_label_edit = self._show_label_input
         self.label_input: Optional[LabelInput] = None
-        self.on_close: Optional[Callable[[], None]] = None
+        # Escape closes the selector; on_cancel is what the host passes for that.
+        self.on_close: Optional[Callable[[], None]] = on_cancel
         self.on_copy_text: Optional[Callable[[Optional[str]], None]] = None
         self.captures_viewport_input = True
 

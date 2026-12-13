@@ -295,8 +295,22 @@ class TreeSelectorTest(unittest.TestCase):
             lambda: closed.append(True),
             initial_filter_mode="default",
         )
-        selector.on_close = lambda: closed.append(True)
         return selector, selected, closed
+
+    def test_escape_closes_without_an_explicit_on_close(self):
+        """The host only passes on_cancel; escape has to close the selector anyway."""
+        closed = []
+        selector = TreeSelector(
+            build_tree(), "a1", 40, self.theme, lambda entry_id: None, lambda: closed.append(True), None
+        )
+        selector.handle_key("escape", {})
+        self.assertEqual(closed, [True])
+
+    def test_escape_closes_an_empty_tree(self):
+        closed = []
+        selector = TreeSelector([], None, 40, self.theme, lambda entry_id: None, lambda: closed.append(True), None)
+        selector.handle_key("escape", {})
+        self.assertEqual(closed, [True])
 
     def test_chrome_renders_title_help_and_borders(self):
         selector, _, _ = self.make()
