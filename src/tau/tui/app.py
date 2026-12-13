@@ -3576,7 +3576,8 @@ class InteractiveApp:
         for name, desc in BUILTIN_COMMANDS.items():
             lines.append(f"  {name:<12} {desc}")
         lines.append("")
-        lines.append("Enter sends · Ctrl+J or Alt+Enter newline · Ctrl+C interrupt · Ctrl+D quit")
+        lines.append("Enter sends · Ctrl+J or Shift+Enter newline · Alt+Enter queues a follow-up")
+        lines.append("Ctrl+C interrupt · Ctrl+D quit · Ctrl+L model · Shift+Tab thinking")
         lines.append("Ctrl+Home / Ctrl+End jump to the top / bottom of the output")
         self.transcript = [self.theme.style(line, fg="text") for line in lines]
         self._view_start = None
