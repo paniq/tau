@@ -21,7 +21,7 @@ import subprocess
 import sys
 import tempfile
 
-TAU = os.path.expanduser("~/tau-py/.venv/bin/tau")
+TAU = os.path.expanduser("~/tau/.venv/bin/tau")
 
 # One case per tool the model is actually offered. `prompt` asks for the tool by name and
 # then for a verdict; `setup` prepares the fixture directory the case runs in.

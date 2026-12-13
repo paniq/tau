@@ -1,4 +1,4 @@
-# NOTES.md — project brief for ~/tau-py
+# NOTES.md — project brief for ~/tau
 
 Evergreen only: what the project is, how to verify it, decisions already made, and the
 current direction. No progress history. `README.md` is the public doc; `PLAN.md` (local only, gitignored) holds
@@ -12,10 +12,10 @@ MCP, Python extensions, and a fullscreen TUI.
 
 - **Language:** Python, **standard library only** — never `pip install` a runtime dep.
   `ruff` is a dev-only extra.
-- **Repo:** `~/tau-py`, branch `main`, remote `origin` = `git@github.com:paniq/tau.git`.
+- **Repo:** `~/tau`, branch `main`, remote `origin` = `git@github.com:paniq/tau.git`.
 - **Package:** `src/tau/` with `ai/`, `agent_core/`, `coding_agent/`, `tui/`, `mcp/`,
   `extensions/`. Editable-installed into `.venv/`.
-- **Installed as the system `tau`:** `~/.tau/agent/bin/tau` execs `~/tau-py/.venv/bin/tau`;
+- **Installed as the system `tau`:** `~/.tau/agent/bin/tau` execs `~/tau/.venv/bin/tau`;
   `~/bin/tau` symlinks the launcher. The original Node build is preserved as
   `~/.tau/agent/bin/tau-node` (rollback: `cp ~/.tau/agent/bin/tau-node ~/.tau/agent/bin/tau`).
 
