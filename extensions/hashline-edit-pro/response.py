@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from .hashline.hash import HASH_SEP
 from .replace_diff import gen_diff, gen_patch
+
+from .edit_fidelity import annotate_literal_escape_hints, dedupe_literal_escape_hints, fidelity_hints
 from .utils import clip_line, vis_lines
 
 
@@ -103,6 +105,7 @@ def build_changed(
     spans=None,
     verb="replaced",
     diff_context_lines=1,
+    fidelity_options=None,
 ):
     """(text, details) for an edit that changed the file."""
     result_lines = vis_lines(result)
@@ -111,7 +114,19 @@ def build_changed(
     )
     added_lines = edit_meta["added_lines"]
     removed_lines = edit_meta["removed_lines"]
-    notice_warnings, hints = split_notices(warnings)
+    opts = fidelity_options or {}
+    separator_moved = opts.get("separatorMoved", verb in ("inserted", "edited"))
+    indent_hints_on = opts.get("indentHints", verb not in ("copied", "moved"))
+    fidelity = fidelity_hints(
+        original_normalized,
+        result,
+        spans,
+        original_hashes,
+        {"separatorMoved": separator_moved, "indentHints": indent_hints_on, "resultHashes": result_hashes},
+    )
+    all_notices = [*(warnings or []), *fidelity] if fidelity else list(warnings or [])
+    notice_warnings, hints = split_notices(all_notices)
+    hints = dedupe_literal_escape_hints(annotate_literal_escape_hints(hints, result, spans, result_hashes))
     notices_block = _warn_block(notice_warnings) + _hint_block(hints)
     success_prefix = f"Successfully {verb} in {path}."
     if added_lines > 0 or removed_lines > 0:
