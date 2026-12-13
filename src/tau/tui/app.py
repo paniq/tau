@@ -660,11 +660,16 @@ class Editor:
         self.delete_selection()
         lines = source.split("\n")
         cur = self.lines[self.row]
-        first = cur[: self.col] + lines[0]
-        last = lines[-1] + cur[self.col :]
-        self.lines[self.row : self.row + 1] = [first, *lines[1:-1], last]
-        self.row += len(lines) - 1
-        self.col = len(lines[-1]) if len(lines) > 1 else len(first)
+        head, tail = cur[: self.col], cur[self.col :]
+        if len(lines) == 1:
+            # One line splices into the cursor position; emitting a second line here
+            # duplicated the pasted text.
+            self.lines[self.row] = head + lines[0] + tail
+            self.col = len(head) + len(lines[0])
+        else:
+            self.lines[self.row : self.row + 1] = [head + lines[0], *lines[1:-1], lines[-1] + tail]
+            self.row += len(lines) - 1
+            self.col = len(lines[-1])
         self.sel_anchor = None
 
     def move_left(self, extend: bool = False):
