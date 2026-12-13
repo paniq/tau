@@ -1073,10 +1073,12 @@ class TranscriptRenderer:
         # Tool results render inline with their tool call (like the original's
         # ToolExecutionComponent), so index them by call id first.
         self._results_by_id = {}
+        # Line metadata is rebuilt with the transcript: the click handler indexes it by
+        # transcript line, so a stale copy from an earlier, differently shaped render
+        # would send clicks to the wrong block.
+        self._meta = []
         self._streaming = streaming
         self._placements = {}
-        # Tool results render inline with their tool call, so index them first.
-        self._results_by_id = {}
         for msg in messages:
             role = msg.get("role") if isinstance(msg, dict) else getattr(msg, "role", None)
             if role == "toolResult":
@@ -3585,10 +3587,15 @@ class InteractiveApp:
             self.hide_thinking = not self.hide_thinking
             sm.set("hideThinkingBlock", self.hide_thinking)
             self.renderer.hide_thinking = self.hide_thinking
+            # Per-run clicks are individual choices; the global switch overrides them.
+            self.renderer._thinking_overrides.clear()
         elif action == "autoresize":
             images = dict(sm.get("images") or {})
             images["autoResize"] = not bool(images.get("autoResize", True))
             sm.set("images", images)
+        # Transcript lines are pre-rendered strings, so a settings change that alters
+        # their content needs a rebuild, not just a redraw.
+        self._transcript_stale = True
         self._mark_dirty()
 
     def _cycle_thinking(self):
