@@ -353,6 +353,13 @@ def convert_messages(model: Model, context: dict, compat: dict) -> list:
                     if len(assistant_text) > 0:
                         assistant_msg["content"] = assistant_text
                     field = _block_get(non_empty_thinking[0], "thinking_signature", "thinkingSignature")
+                    if field not in OPENAI_COMPLETIONS_REASONING_FIELDS:
+                        # Sessions written before signatures existed carry none; an
+                        # openai-format reasoning model still accepts the replay.
+                        if model.reasoning and compat.get("thinkingFormat") == "openai":
+                            field = "reasoning_content"
+                        else:
+                            field = None
                     if field in OPENAI_COMPLETIONS_REASONING_FIELDS:
                         assistant_msg[field] = "\n".join(_block_get(b, "thinking", "thinking") for b in non_empty_thinking)
             elif len(assistant_text) > 0:
@@ -771,6 +778,8 @@ def stream(model: Model, context: dict, options: Optional[dict] = None) -> Assis
                         reasoning_delta = delta[found_reasoning_field]
                         if isinstance(reasoning_delta, str) and len(reasoning_delta) > 0:
                             block = ensure_thinking_block()
+                            if block.thinking_signature is None:
+                                block.thinking_signature = found_reasoning_field
                             block.thinking += reasoning_delta
                             if progress is not None:
                                 progress.content_delta(len(reasoning_delta))
