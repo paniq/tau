@@ -193,6 +193,34 @@ def _kitty_transmit(image_id: int, b64: str) -> str:
     return "".join(parts)
 
 
+# Chrome for the selector overlays: title, notice and hint per kind, taken from the
+# reference's selector components.
+_OVERLAY_TITLES = {
+    "model": {"notice": "Only showing models from configured providers. Use /login to add providers.",
+              "hint": "  Enter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel"},
+    "thinking": {"title": "Thinking Level",
+                 "subtitle": "Shift+Tab cycles thinking levels in-session",
+                 "hint": "  Enter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel"},
+    "settings": {"title": "Settings", "hint": "  Enter to change · Escape/Ctrl+C to cancel"},
+    "trust": {"title": "Project trust", "hint": "  Enter to choose · Escape/Ctrl+C to cancel"},
+    "sessions": {"title": "Resume session", "hint": "  type to filter · Enter to resume · Escape/Ctrl+C to cancel"},
+}
+
+def _distinct_model_name(model_id: str, name: str) -> Optional[str]:
+    """A model's display name when it says something the id does not already say."""
+    if not name:
+        return None
+    id_words = re.split(r"[-_./ ]+", model_id.lower())
+    tokens = {word for word in id_words if word}
+    compact = "".join(id_words)
+
+    def covered(word: str) -> bool:
+        return word in tokens or (len(word) > 1 and word in compact)
+
+    name_words = [word for word in re.split(r"[-_./ ]+", name.lower()) if word]
+    return None if all(covered(word) for word in name_words) else name
+
+
 class _PendingResult:
     """Empty stand-in passed to renderResult while a tool is still running."""
 
@@ -2144,9 +2172,9 @@ class InteractiveApp:
         pending_lines = self._pending_lines(cols)
         menu_lines = self._render_slash_menu(cols)
         overlay_lines = self._render_overlay(cols)
-        # The tree selector takes the screen over (the reference swaps the editor out for
-        # it), so the editor box is not drawn while it is open.
-        editor_lines = [] if overlay_lines and self.overlay["kind"] == "tree" else self._render_editor(cols)
+        # A selector takes the screen over: the reference swaps the editor out for it, so
+        # the editor box is not drawn while any overlay is open.
+        editor_lines = [] if self.overlay is not None else self._render_editor(cols)
         footer_height = len(footer)
         editor_height = len(editor_lines) + len(menu_lines) + len(overlay_lines) + len(pending_lines)
         transcript_height = max(1, rows - editor_height - footer_height)
@@ -2665,6 +2693,7 @@ class InteractiveApp:
             if not self.editor.text().strip() and not self._running_flag:
                 self.should_exit = True
         elif key == "ctrl+l":
+            self._overlay_filter = ""
             self._open_overlay("model")
         elif key == "shift+tab":
             self._cycle_thinking()
@@ -3015,7 +3044,35 @@ class InteractiveApp:
             lines.append(t.style(" " + label, fg="muted"))
         return lines
 
-    # -- selector overlays (model / thinking)
+    # -- selector overlays (model / thinking / settings / trust / sessions)
+
+    # The reference's selector hints, with its key names.
+    SELECT_HINT = "  Enter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel"
+    MODEL_NOTICE = "Only showing models from configured providers. Use /login to add providers."
+    MODEL_VISIBLE = 10
+
+    def _overlay_chrome(self, width: int, body: List[str], title: Optional[str] = None,
+                        subtitle: Optional[str] = None, notice: Optional[str] = None,
+                        hint: Optional[str] = None) -> List[str]:
+        """Border, title, notice, the body, then the hint and the closing border."""
+        t = self.theme
+        border = t.style("─" * width, fg="border")
+        lines = [border, ""]
+        if title:
+            lines.append(t.bold(title))
+            lines.append("")
+        if subtitle:
+            lines.append(subtitle)
+            lines.append("")
+        if notice:
+            lines.append(t.style(notice, fg="warning"))
+            lines.append("")
+        lines.extend(body)
+        lines.append("")
+        if hint:
+            lines.append(t.style(hint, fg="dim"))
+        lines.append(border)
+        return lines
 
     def _open_overlay(self, kind: str):
         if kind == "thinking":
@@ -3028,7 +3085,9 @@ class InteractiveApp:
                 desc = _THINKING_DESCRIPTIONS.get(level, "")
                 if level == default_level:
                     desc += " · default"
-                items.append((f"{marker}{level}  ·  {desc}", level, level == current))
+                # (label, value, current, spans, description) — the label column carries
+                # the marker, as SelectList renders it.
+                items.append((f"{marker}{level}", level, level == current, None, desc))
         elif kind == "trust":
             from ..coding_agent.trust_manager import get_entry
 
@@ -3061,13 +3120,7 @@ class InteractiveApp:
                     break
             selected = 0
         else:
-            items = []
-            current = self.session.agent.model
-            for model in self.session.model_runtime.get_available_snapshot():
-                label = f"{model.provider}/{model.id}"
-                if getattr(model, "reasoning", False):
-                    label += " • reasoning"
-                items.append((label, model, model is current))
+            items = self._model_items()
         if not items:
             self.overlay = {"kind": kind, "items": [], "selected": 0}
             if kind != "sessions":
@@ -3075,18 +3128,53 @@ class InteractiveApp:
             return
         selected = next((i for i, item in enumerate(items) if item[2]), 0)
         self.overlay = {"kind": kind, "items": items, "selected": selected}
+    def _model_items(self) -> List[Tuple[str, object, bool, List[Tuple[str, Optional[str]]]]]:
+        """The /model list, styled like model-selector.ts: default first, then provider."""
+        settings = self.session.settings_manager
+        default_provider = settings.get("defaultProvider")
+        default_model = settings.get("defaultModel")
+        current = self.session.agent.model
+        query = self._overlay_filter.lower()
 
+        def is_default(model) -> bool:
+            return model.provider == default_provider and model.id == default_model
+
+        models = sorted(
+            self.session.model_runtime.get_available_snapshot(),
+            key=lambda model: (not is_default(model), model.provider, model.id),
+        )
+        items = []
+        for model in models:
+            name = (getattr(model, "name", "") or "").strip()
+            haystack = f"{model.provider}/{model.id} {name}".lower()
+            if query and query not in haystack:
+                continue
+            selected = model is current
+            spans: List[Tuple[str, Optional[str]]] = [("→ " if selected else "  ", "accent" if selected else None)]
+            spans.append(("✓ " if model is current else "  ", "accent"))
+            spans.append((model.id, "accent" if selected else None))
+            distinct = _distinct_model_name(model.id, name)
+            if distinct:
+                spans.append((f" ({distinct})", "muted"))
+            label = getattr(model, "label", None)
+            if label:
+                spans.append((f" · {label}", "muted"))
+            spans.append((f" [{model.provider}]", "muted"))
+            if is_default(model):
+                spans.append((" · default", "muted"))
+            items.append(("".join(text for text, _ in spans), model, model is current, spans))
+        return items
     def _overlay_key(self, key: str, info: dict):
         overlay = self.overlay
         items = overlay["items"]
-        if overlay["kind"] == "sessions":
+        if overlay["kind"] in ("sessions", "model", "thinking"):
             if key == "char":
                 self._overlay_filter += info.get("char", "")
-                self._open_overlay("sessions")
+                self._open_overlay(overlay["kind"])
                 return
             if key == "backspace":
                 self._overlay_filter = self._overlay_filter[:-1]
-                self._open_overlay("sessions")
+                self._open_overlay(overlay["kind"])
                 return
         if overlay["kind"] == "tree":
             overlay["selector"].handle_key(key, info)
@@ -3097,6 +3185,15 @@ class InteractiveApp:
             effective = self.session.set_thinking_level(value, persist=True)
             self.overlay = None
             self.status_text = f"Default thinking level: {effective}"
+            return
+        if overlay["kind"] == "model" and key == "ctrl+s" and items:
+            # app.models.save: keep this model as the default for new sessions.
+            model = items[overlay["selected"]][1]
+            settings = self.session.settings_manager
+            settings.set("defaultProvider", model.provider)
+            settings.set("defaultModel", model.id)
+            self.overlay = None
+            self.status_text = f"Default model: {model.provider}/{model.id}"
             return
         if not items:
             if key == "escape":
@@ -3232,29 +3329,84 @@ class InteractiveApp:
         if overlay["kind"] == "tree":
             return overlay["selector"].render(width)
         t = self.theme
+        kind = overlay["kind"]
         items = overlay["items"]
         if not items:
             empty = {
-                "sessions": " no other sessions found",
-            }.get(overlay["kind"], " no entries")
-            return [t.style(empty, fg="dim"), t.style(" escape closes", fg="dim")]
-        out = []
-        if overlay["kind"] == "thinking":
-            out.append(t.style(" enter selects · ctrl+s sets as default · esc closes", fg="dim"))
-        start = max(0, min(overlay["selected"] - 4, len(items) - 9))
-        for i in range(start, min(start + 9, len(items))):
-            item = items[i]
-            spans = item[3] if len(item) > 3 else None
-            if spans is None:
-                row = t.style(item[0], fg="text")
-            else:
-                row = "".join(t.fg(token, text) if token else text for text, token in spans)
-            if i == overlay["selected"]:
-                pad = " " * max(0, width - 1 - _visible_width(row))
-                out.append(t.style(" " + row + pad, bg="selectedBg"))
-            else:
-                out.append(" " + row)
-        return out
+                "sessions": "  No other sessions found",
+                "model": "  No matching models",
+            }.get(kind, "  nothing to select")
+            return self._overlay_chrome(width, [t.style(empty, fg="muted")], **_OVERLAY_TITLES.get(kind, {}))
+
+        visible = self.MODEL_VISIBLE if kind == "model" else 9
+        selected = overlay["selected"]
+        start = max(0, min(selected - visible // 2, len(items) - visible))
+        end = min(start + visible, len(items))
+
+        body: List[str] = []
+        if kind in ("model", "thinking", "sessions"):
+            body.append(t.style(">", fg="accent") + self._overlay_filter)
+            body.append("")
+        if kind in ("thinking", "settings"):
+            # SelectList's two-column layout: a label column sized to the widest entry,
+            # then the description in muted text.
+            primary = self._select_column_width([item for item in items], width)
+            for i in range(start, end):
+                item = items[i]
+                label, description = item[0], (item[4] if len(item) > 4 else "")
+                body.append(self._select_row(label, description, i == selected, primary, width))
+        else:
+            for i in range(start, end):
+                item = items[i]
+                spans = item[3] if len(item) > 3 else None
+                if spans is None:
+                    row = t.style(item[0], fg="text")
+                else:
+                    row = "".join(t.fg(token, text) if token else text for text, token in spans)
+                if i == selected:
+                    pad = " " * max(0, width - _visible_width(row))
+                    body.append(t.style(row + pad, bg="selectedBg"))
+                else:
+                    body.append(row)
+
+        if end < len(items) or start > 0:
+            body.append(t.style(f"  ({selected + 1}/{len(items)})", fg="muted"))
+        if kind == "model":
+            model = items[selected][1]
+            name = (getattr(model, "name", "") or "").strip()
+            if name:
+                body.append("")
+                body.append(t.style(f"  Model Name: {name}", fg="muted"))
+
+        return self._overlay_chrome(width, body, **_OVERLAY_TITLES.get(kind, {}))
+
+    # SelectList column layout (tau-tui components/select-list.ts).
+    PRIMARY_COLUMN_GAP = 2
+    MIN_DESCRIPTION_WIDTH = 10
+    PRIMARY_COLUMN_MIN = 12
+    PRIMARY_COLUMN_MAX = 32
+
+    def _select_column_width(self, items: List[Tuple], width: int) -> int:
+        widest = max((_visible_width(item[0]) + self.PRIMARY_COLUMN_GAP for item in items), default=0)
+        return max(self.PRIMARY_COLUMN_MIN, min(self.PRIMARY_COLUMN_MAX, widest))
+
+    def _select_row(self, label: str, description: str, selected: bool, primary: int, width: int) -> str:
+        t = self.theme
+        prefix = t.fg("accent", "→ ") if selected else "  "
+        prefix_width = 2
+        effective = max(1, min(primary, width - prefix_width - 4))
+        max_primary = max(1, effective - self.PRIMARY_COLUMN_GAP)
+        value = label if _visible_width(label) <= max_primary else label[:max_primary]
+        value_width = _visible_width(value)
+        spacing = " " * max(1, effective - value_width)
+        if not description or width <= 40:
+            return prefix + (t.fg("accent", value) if selected else value)
+        description_start = prefix_width + value_width + len(spacing)
+        remaining = width - description_start - 2
+        if remaining <= self.MIN_DESCRIPTION_WIDTH:
+            return prefix + (t.fg("accent", value) if selected else value)
+        head = t.fg("accent", value) if selected else value
+        return prefix + head + t.fg("muted", spacing + description[:remaining])
 
     def _history_prev(self):
         if not self.history:
@@ -3315,6 +3467,7 @@ class InteractiveApp:
         elif cmd == "/trust":
             self._open_overlay("trust")
         elif cmd == "/model":
+            self._overlay_filter = ""
             self._open_overlay("model")
         elif cmd == "/name":
             if arg:
