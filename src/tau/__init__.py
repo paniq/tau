@@ -1,3 +1,3 @@
-"""Python port of the Tau coding agent."""
+"""LR's personal agent harness."""
 
 __version__ = "0.1"
