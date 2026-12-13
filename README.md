@@ -32,11 +32,11 @@ One-shot, or as a stream of JSONL events for scripting:
 ## Configuration
 
 State lives in `~/.tau/agent/`: `models.json` (provider registry), `settings.json`
-(themes, editor behavior, compaction), and `auth.json` (credentials). Point elsewhere with
-`--agent-dir <dir>`. Useful flags: `--model provider/id[:thinking]`, `--provider`,
-`--thinking <level>`, `--tools` / `--exclude-tools`, `--append-system-prompt <file>`,
-`--name`, `--list-models`, `--session-dir`, `--no-session`, `--continue`,
-`--session <id>`, `--fork <path|id>`.
+(themes, editor behavior, compaction, extension `packages`), `mcp.json` (MCP servers), and
+`auth.json` (credentials). Point elsewhere with `--agent-dir <dir>`. Useful flags:
+`--model provider/id[:thinking]`, `--provider`, `--thinking <level>`, `--tools` /
+`--exclude-tools`, `--append-system-prompt <file>`, `--name`, `--list-models`,
+`--session-dir`, `--no-session`, `--continue`, `--session <id>`, `--fork <path|id>`.
 
 ## What it does
 
@@ -45,9 +45,16 @@ State lives in `~/.tau/agent/`: `models.json` (provider registry), `settings.jso
 - **Tools** — `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, with output
   truncation, accumulation, and a per-file mutation queue. `edit` shows a unified diff;
   `read` renders images in terminals with kitty graphics.
+- **Extensions** — Python extensions load from `settings.json` `packages` (a line prefixed
+  with `#` is commented out). `extensions/hashline-edit-pro` ships with the repo: anchored
+  `read`/`replace`/`replace_match`/`insert`/`copy`/`move`/`grep`/`undo_last_change`, where
+  every line carries a stable 5-character anchor, edits are rejected on a stale or ambiguous
+  anchor rather than fuzzy-matched, and the TUI shows a live diff preview plus the anchored
+  result.
 - **Sessions** — JSONL session files in a tree format (`id`/`parentId`), resume
-  (`--continue`, `--session`), forking, branch navigation (`/tree`), and compaction
-  (`/compact`, plus automatic compaction near the context window limit).
+  (`--continue`, `--session`), forking, branch navigation (`/tree`: branch connectors,
+  folding, filters, in-tree search, labels), and compaction (`/compact`, plus automatic
+  compaction near the context window limit).
 - **Skills** — discovered from `~/.tau/agent/skills`, `<cwd>/.tau/skills`,
   `<cwd>/.agents/skills`, and `~/.agents/skills`, and injected into the system prompt.
   Project-local skill directories are gated on a per-project trust decision (`/trust`).
@@ -55,16 +62,17 @@ State lives in `~/.tau/agent/`: `models.json` (provider registry), `settings.jso
   search, mouse text selection with copy-on-select, LaTeX math, mermaid diagrams (rendered
   through node when available), model/thinking/settings overlays, queued follow-up
   messages (`alt+enter`), bash mode (`!cmd`), clipboard copy/paste including images, and
-  dark/light themes.
-- **Markdown** — headings, lists, tables, fenced code with syntax highlighting, links as
-  terminal hyperlinks.
+  dark/light themes. The kitty keyboard protocol is requested on startup, so modified keys
+  such as shift+return arrive distinctly where the terminal supports it.
+- **Markdown** — headings, nested and ordered lists, tables, blockquotes, fenced code with
+  syntax highlighting, and links as terminal hyperlinks.
 
 ## Limitations
 
 - **Providers** — only the `openai-completions` API is wired. Anthropic, Google, Bedrock,
   and OAuth-subscription providers are not.
 - **Extensions** — TypeScript extensions listed in `settings.json` are not executed; they
-  appear in startup output for display only.
+  appear in startup output for display only. Python extensions run.
 - **MCP** — stdio and streamable-HTTP servers from `mcp.json` connect in the background and
   their tools register as `mcp__<server>__<tool>`; servers offering resources also get the
   `list_mcp_resources` / `list_mcp_resource_templates` / `read_mcp_resource` tools.
