@@ -293,7 +293,7 @@ _OVERLAY_TITLES = {
                  "subtitle": "Shift+Tab cycles thinking levels in-session",
                  "hint": "  Enter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel"},
     "settings": {"title": "Settings",
-                 "hint": "  Type to search · enter/space to change · escape/ctrl+c to cancel"},
+                 "hint": "  Type to search · enter to change · escape/ctrl+c to cancel"},
     "trust": {"title": "Project trust", "hint": "  Enter to choose · Escape/Ctrl+C to cancel"},
     "sessions": {"title": "Resume session", "hint": "  type to filter · Enter to resume · Escape/Ctrl+C to cancel"},
 }
