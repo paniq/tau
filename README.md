@@ -78,6 +78,19 @@ State lives in `~/.tau/agent/`: `models.json` (provider registry), `settings.jso
 - **Not implemented** — RPC mode / TypeScript SDK, prompt templates, login
   dialogs, version check / self-update, session sharing.
 
+## Tests
+
+Standard library only, no test dependencies:
+
+```bash
+.venv/bin/python -m unittest discover -s tests -t .
+```
+
+The suite covers the hashline-edit-pro extension (anchor assignment, edit application,
+every tool end to end against temporary files, the TUI renderers) and the session tree
+layout. Extension tests point `TAU_HASHLINE_DIR` at a temporary directory, so they never
+touch `~/.config`.
+
 ## Layout
 
 ```
@@ -88,5 +101,7 @@ src/tau/
   coding_agent/  sessions, tools, model runtime, settings, system prompt, CLI
   tui/           terminal UI: render loop, editor, key parsing, themes, color math
   mcp/           MCP client: JSON-RPC, stdio and streamable-HTTP transports, config
+extensions/      hashline-edit-pro, ported from the TypeScript original
+tests/           unittest suite (see above)
 tools/           development helpers (PTY capture harness for UI testing)
 ```

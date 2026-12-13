@@ -1,0 +1,460 @@
+"""End-to-end tests for the hashline-edit-pro tools.
+
+Each test drives a tool the way the agent loop does: a params dict in, an
+``AgentToolResult`` out, with real files under a temporary working directory and a
+temporary extension state directory.
+"""
+
+import os
+import unittest
+
+from .helpers import ExtensionTestCase
+
+
+class ReadToolTest(ExtensionTestCase):
+    def setUp(self):
+        super().setUp()
+        self.read = self.tool("read")["execute"]
+
+    def test_rows_carry_an_anchor_and_the_separator(self):
+        self.write_file("a.txt", "alpha\nbeta\ngamma\n")
+        text = self.text_of(self.read("t1", {"path": "a.txt"}, ctx=self.ctx()))
+        lines = text.split("\n")
+        self.assertEqual(len(lines), 3)
+        for line in lines:
+            anchor, _, content = line.partition("│")
+            self.assertRegex(anchor, r"^[a-z]{5}$")
+        self.assertEqual([line.split("│", 1)[1] for line in lines], ["alpha", "beta", "gamma"])
+
+    def test_offset_and_limit_page_through_the_file(self):
+        self.write_file("a.txt", "\n".join(f"line {i}" for i in range(1, 11)) + "\n")
+        text = self.text_of(self.read("t1", {"path": "a.txt", "offset": 3, "limit": 2}, ctx=self.ctx()))
+        self.assertIn("line 3", text)
+        self.assertIn("line 4", text)
+        self.assertNotIn("line 5", text)
+        self.assertIn("Use offset=", text)
+
+    def test_offset_beyond_the_end_is_reported(self):
+        self.write_file("a.txt", "one\ntwo\n")
+        text = self.text_of(self.read("t1", {"path": "a.txt", "offset": 9}, ctx=self.ctx()))
+        self.assertIn("beyond end of file", text)
+
+    def test_empty_file_suggests_insert(self):
+        self.write_file("empty.txt", "")
+        text = self.text_of(self.read("t1", {"path": "empty.txt"}, ctx=self.ctx()))
+        self.assertIn("File is empty", text)
+
+    def test_missing_file_raises(self):
+        with self.assertRaises(Exception):
+            self.read("t1", {"path": "nope.txt"}, ctx=self.ctx())
+
+    def test_served_anchor_works_as_an_offset(self):
+        self.write_file("a.txt", "\n".join(f"line {i}" for i in range(1, 21)) + "\n")
+        first = self.text_of(self.read("t1", {"path": "a.txt", "limit": 5}, ctx=self.ctx()))
+        anchor = first.split("\n")[4].split("│", 1)[0]
+        second = self.text_of(self.read("t2", {"path": "a.txt", "offset": anchor}, ctx=self.ctx()))
+        self.assertIn("line 5", second.split("\n")[0])
+
+    def test_stale_anchor_offset_is_rejected(self):
+        self.write_file("a.txt", "one\ntwo\n")
+        with self.assertRaises(Exception) as caught:
+            self.read("t1", {"path": "a.txt", "offset": "zzzzz"}, ctx=self.ctx())
+        self.assertIn("zzzzz", str(caught.exception))
+
+
+class ReplaceToolTest(ExtensionTestCase):
+    def setUp(self):
+        super().setUp()
+        self.read = self.tool("read")["execute"]
+        self.replace = self.tool("replace")["execute"]
+
+    def anchors(self, name="a.txt", **params):
+        text = self.text_of(self.read("t1", dict({"path": name}, **params), ctx=self.ctx()))
+        return [line.split("│", 1)[0] for line in text.split("\n") if "│" in line]
+
+    def test_replaces_one_line_and_rewrites_the_file(self):
+        self.write_file("a.txt", "alpha\nbeta\ngamma\n")
+        anchors = self.anchors()
+        result = self.replace(
+            "t2",
+            {"path": "a.txt", "remove_from": anchors[1], "remove_to": anchors[1], "text": "BETA"},
+            ctx=self.ctx(),
+        )
+        self.assertEqual(self.read_file("a.txt"), "alpha\nBETA\ngamma\n")
+        self.assertIn("-", self.text_of(result))
+
+    def test_replaces_a_range(self):
+        self.write_file("a.txt", "one\ntwo\nthree\n")
+        anchors = self.anchors()
+        self.replace(
+            "t2",
+            {
+                "path": "a.txt",
+                "remove_from": anchors[0],
+                "remove_to": anchors[1],
+                "text": "merged",
+            },
+            ctx=self.ctx(),
+        )
+        self.assertEqual(self.read_file("a.txt"), "merged\nthree\n")
+
+    def test_empty_text_deletes_the_range(self):
+        self.write_file("a.txt", "one\ntwo\nthree\n")
+        anchors = self.anchors()
+        self.replace(
+            "t2",
+            {"path": "a.txt", "remove_from": anchors[1], "remove_to": anchors[1], "text": ""},
+            ctx=self.ctx(),
+        )
+        self.assertEqual(self.read_file("a.txt"), "one\nthree\n")
+
+    def test_preserves_crlf_endings(self):
+        self.write_file("a.txt", "one\r\ntwo\r\nthree\r\n")
+        anchors = self.anchors()
+        self.replace(
+            "t2",
+            {"path": "a.txt", "remove_from": anchors[1], "remove_to": anchors[1], "text": "TWO"},
+            ctx=self.ctx(),
+        )
+        self.assertEqual(self.read_file("a.txt"), "one\r\nTWO\r\nthree\r\n")
+
+    def test_stale_anchor_is_rejected_and_the_file_is_untouched(self):
+        self.write_file("a.txt", "alpha\nbeta\n")
+        anchors = self.anchors()
+        self.write_file("a.txt", "alpha\nBETA CHANGED\n")
+        with self.assertRaises(Exception):
+            self.replace(
+                "t2",
+                {"path": "a.txt", "remove_from": anchors[1], "remove_to": anchors[1], "text": "x"},
+                ctx=self.ctx(),
+            )
+        self.assertEqual(self.read_file("a.txt"), "alpha\nBETA CHANGED\n")
+    def test_reversed_range_is_swapped(self):
+        self.write_file("a.txt", "one\ntwo\nthree\n")
+        anchors = self.anchors()
+        self.replace(
+            "t2",
+            {
+                "path": "a.txt",
+                "remove_from": anchors[2],
+                "remove_to": anchors[0],
+                "text": "swapped",
+            },
+            ctx=self.ctx(),
+        )
+        self.assertEqual(self.read_file("a.txt"), "swapped\n")
+
+    def test_result_carries_a_diff(self):
+        self.write_file("a.txt", "alpha\nbeta\n")
+        anchors = self.anchors()
+        result = self.replace(
+            "t2",
+            {"path": "a.txt", "remove_from": anchors[0], "remove_to": anchors[0], "text": "ALPHA"},
+            ctx=self.ctx(),
+        )
+        details = getattr(result, "details", None) or {}
+        self.assertIn("diff", details)
+        self.assertIn("ALPHA", details["diff"])
+
+
+class ReplaceMatchToolTest(ExtensionTestCase):
+    def setUp(self):
+        super().setUp()
+        self.read = self.tool("read")["execute"]
+        self.replace_match = self.tool("replace_match")["execute"]
+
+    def anchors(self, name="a.txt"):
+        text = self.text_of(self.read("t1", {"path": name}, ctx=self.ctx()))
+        return [line.split("│", 1)[0] for line in text.split("\n") if "│" in line]
+
+    def test_replaces_the_first_occurrence_in_a_range(self):
+        self.write_file("a.txt", "let x = 1\nlet x = 2\n")
+        anchors = self.anchors()
+        self.replace_match(
+            "t2",
+            {
+                "path": "a.txt",
+                "replace_from": anchors[0],
+                "replace_to": anchors[0],
+                "match": "x",
+                "replacement": "y",
+            },
+            ctx=self.ctx(),
+        )
+        self.assertEqual(self.read_file("a.txt"), "let y = 1\nlet x = 2\n")
+
+    def test_replaces_every_occurrence_in_the_range(self):
+        self.write_file("a.txt", "foo foo\n")
+        anchors = self.anchors()
+        self.replace_match(
+            "t2",
+            {
+                "path": "a.txt",
+                "replace_from": anchors[0],
+                "replace_to": anchors[0],
+                "match": "foo",
+                "replacement": "bar",
+            },
+            ctx=self.ctx(),
+        )
+        self.assertEqual(self.read_file("a.txt"), "bar bar\n")
+    def test_missing_match_text_is_refused(self):
+        self.write_file("a.txt", "hello world\n")
+        anchors = self.anchors()
+        with self.assertRaises(Exception):
+            self.replace_match(
+                "t2",
+                {
+                    "path": "a.txt",
+                    "replace_from": anchors[0],
+                    "replace_to": anchors[0],
+                    "match": "nope",
+                    "replacement": "x",
+                },
+                ctx=self.ctx(),
+            )
+
+    def test_embedded_match_is_refused_without_allow_embedded(self):
+        self.write_file("a.txt", "prefix_foo suffix\n")
+        anchors = self.anchors()
+        with self.assertRaises(Exception) as caught:
+            self.replace_match(
+                "t2",
+                {
+                    "path": "a.txt",
+                    "replace_from": anchors[0],
+                    "replace_to": anchors[0],
+                    "match": "foo",
+                    "replacement": "bar",
+                },
+                ctx=self.ctx(),
+            )
+        message = str(caught.exception)
+        self.assertIn("prefix_foo", message)
+        self.assertEqual(self.read_file("a.txt"), "prefix_foo suffix\n")
+
+
+class InsertToolTest(ExtensionTestCase):
+    def setUp(self):
+        super().setUp()
+        self.read = self.tool("read")["execute"]
+        self.insert = self.tool("insert")["execute"]
+
+    def anchors(self, name="a.txt"):
+        text = self.text_of(self.read("t1", {"path": name}, ctx=self.ctx()))
+        return [line.split("│", 1)[0] for line in text.split("\n") if "│" in line]
+
+    def test_inserts_after_and_before(self):
+        self.write_file("a.txt", "one\nthree\n")
+        anchors = self.anchors()
+        self.insert("t2", {"path": "a.txt", "anchor": anchors[0], "direction": "after", "text": "two"}, ctx=self.ctx())
+        self.assertEqual(self.read_file("a.txt"), "one\ntwo\nthree\n")
+        anchors = self.anchors()
+        self.insert(
+            "t3",
+            {"path": "a.txt", "anchor": anchors[0], "direction": "before", "text": "zero"},
+            ctx=self.ctx(),
+        )
+        self.assertEqual(self.read_file("a.txt"), "zero\none\ntwo\nthree\n")
+
+    def test_empty_text_inserts_a_blank_line(self):
+        self.write_file("a.txt", "one\n")
+        anchors = self.anchors()
+        self.insert("t2", {"path": "a.txt", "anchor": anchors[0], "direction": "after", "text": ""}, ctx=self.ctx())
+        self.assertEqual(self.read_file("a.txt"), "one\n\n")
+
+
+class CopyMoveToolTest(ExtensionTestCase):
+    def setUp(self):
+        super().setUp()
+        self.read = self.tool("read")["execute"]
+        self.copy = self.tool("copy")["execute"]
+        self.move = self.tool("move")["execute"]
+
+    def anchors(self, name="a.txt"):
+        text = self.text_of(self.read("t1", {"path": name}, ctx=self.ctx()))
+        return [line.split("│", 1)[0] for line in text.split("\n") if "│" in line]
+
+    def test_copy_duplicates_a_block(self):
+        self.write_file("a.txt", "one\ntwo\nthree\n")
+        anchors = self.anchors()
+        self.copy(
+            "t2",
+            {
+                "path": "a.txt",
+                "source_from": anchors[0],
+                "source_to": anchors[1],
+                "anchor": anchors[2],
+                "direction": "after",
+            },
+            ctx=self.ctx(),
+        )
+        self.assertEqual(self.read_file("a.txt"), "one\ntwo\nthree\none\ntwo\n")
+
+    def test_move_relocates_a_block(self):
+        self.write_file("a.txt", "one\ntwo\nthree\n")
+        anchors = self.anchors()
+        self.move(
+            "t2",
+            {
+                "path": "a.txt",
+                "source_from": anchors[0],
+                "source_to": anchors[0],
+                "anchor": anchors[2],
+                "direction": "after",
+            },
+            ctx=self.ctx(),
+        )
+        self.assertEqual(self.read_file("a.txt"), "two\nthree\none\n")
+
+    def test_copy_refuses_an_overlapping_destination(self):
+        self.write_file("a.txt", "one\ntwo\n")
+        anchors = self.anchors()
+        with self.assertRaises(Exception):
+            self.copy(
+                "t2",
+                {
+                    "path": "a.txt",
+                    "source_from": anchors[0],
+                    "source_to": anchors[1],
+                    "anchor": anchors[0],
+                    "direction": "after",
+                },
+                ctx=self.ctx(),
+            )
+
+
+class GrepToolTest(ExtensionTestCase):
+    def setUp(self):
+        super().setUp()
+        self.grep = self.tool("grep")["execute"]
+
+    def test_finds_matching_lines_with_anchors(self):
+        self.write_file("a.txt", "alpha\nbeta target\ngamma\n")
+        text = self.text_of(self.grep("t1", {"pattern": "target", "path": "."}, ctx=self.ctx()))
+        self.assertIn("=== a.txt ===", text)
+        row = [line for line in text.split("\n") if "beta target" in line][0]
+        # Rows look like "2:│anchor│content".
+        line_number, _, rest = row.partition(":│")
+        anchor, _, content = rest.partition("│")
+        self.assertEqual(line_number, "2")
+        self.assertRegex(anchor, r"^[a-z]{5}$")
+        self.assertEqual(content, "beta target")
+    def test_respects_the_glob_filter(self):
+        self.write_file("keep.txt", "needle here\n")
+        self.write_file("skip.md", "needle there\n")
+        text = self.text_of(self.grep("t1", {"pattern": "needle", "path": ".", "glob": "*.txt"}, ctx=self.ctx()))
+        self.assertIn("keep.txt", text)
+        self.assertNotIn("skip.md", text)
+
+    def test_no_match_reports_nothing(self):
+        self.write_file("a.txt", "alpha\n")
+        text = self.text_of(self.grep("t1", {"pattern": "zzz", "path": "."}, ctx=self.ctx()))
+        self.assertNotIn("alpha", text)
+
+
+class UndoToolTest(ExtensionTestCase):
+    def setUp(self):
+        super().setUp()
+        self.read = self.tool("read")["execute"]
+        self.replace = self.tool("replace")["execute"]
+        self.undo = self.tool("undo_last_change")["execute"]
+
+    def anchors(self, name="a.txt"):
+        text = self.text_of(self.read("t1", {"path": name}, ctx=self.ctx()))
+        return [line.split("│", 1)[0] for line in text.split("\n") if "│" in line]
+
+    def test_undo_restores_the_previous_content(self):
+        self.write_file("a.txt", "alpha\nbeta\n")
+        anchors = self.anchors()
+        self.replace(
+            "t2",
+            {"path": "a.txt", "remove_from": anchors[0], "remove_to": anchors[0], "text": "ALPHA"},
+            ctx=self.ctx(),
+        )
+        self.assertEqual(self.read_file("a.txt"), "ALPHA\nbeta\n")
+        self.text_of(self.undo("t3", {"path": "a.txt"}, ctx=self.ctx()))
+        self.assertEqual(self.read_file("a.txt"), "alpha\nbeta\n")
+
+    def test_undo_without_history_is_an_error(self):
+        self.write_file("a.txt", "alpha\n")
+        with self.assertRaises(Exception) as caught:
+            self.undo("t2", {"path": "a.txt"}, ctx=self.ctx())
+        self.assertIn("E_UNDO_NONE", str(caught.exception))
+        self.assertEqual(self.read_file("a.txt"), "alpha\n")
+
+    def test_undo_reports_a_minimal_diff(self):
+        self.write_file("a.txt", "alpha\nbeta\ngamma\n")
+        anchors = self.anchors()
+        self.replace(
+            "t2",
+            {"path": "a.txt", "remove_from": anchors[1], "remove_to": anchors[1], "text": "BETA"},
+            ctx=self.ctx(),
+        )
+        result = self.undo("t3", {"path": "a.txt"}, ctx=self.ctx())
+        text = self.text_of(result)
+        self.assertIn("Removed 1 line(s), restored 1 line(s).", text)
+        diff = result.details["diff"]
+        # Only the changed line appears, as a removal of the edit and a restoration.
+        self.assertNotIn("alpha", diff.split("\n")[0] if diff.startswith("alpha") else "")
+        changed = [line for line in diff.split("\n") if line.startswith(("+", "-"))]
+        self.assertEqual(len(changed), 2)
+        self.assertTrue(any("BETA" in line for line in changed))
+        self.assertTrue(any("beta" in line for line in changed))
+
+    def test_undo_restores_the_anchor_snapshot(self):
+        self.write_file("a.txt", "alpha\nbeta\n")
+        before = self.anchors()
+        self.replace(
+            "t2",
+            {"path": "a.txt", "remove_from": before[1], "remove_to": before[1], "text": "BETA"},
+            ctx=self.ctx(),
+        )
+        self.undo("t3", {"path": "a.txt"}, ctx=self.ctx())
+        self.assertEqual(self.anchors(), before)
+
+
+class HashStoreTest(ExtensionTestCase):
+    """The snapshot store is what makes anchors survive across processes."""
+
+    def snapshot(self):
+        store = self.ext.hash_store.load_hash_store()
+        return self.ext.hash_store.get_allocated_state(store, os.path.join(self.cwd, "a.txt"))
+
+    def test_read_persists_the_allocation(self):
+        self.write_file("a.txt", "alpha\nbeta\n")
+        self.tool("read")["execute"]("t1", {"path": "a.txt"}, ctx=self.ctx())
+        state = self.snapshot()
+        self.assertIsNotNone(state)
+        self.assertEqual(len(state["anchors"]), 2)
+
+    def test_edit_persists_the_result_allocation(self):
+        self.write_file("a.txt", "alpha\nbeta\n")
+        read = self.tool("read")["execute"]
+        before = self.text_of(read("t1", {"path": "a.txt"}, ctx=self.ctx()))
+        first, second = [line.split("│", 1)[0] for line in before.split("\n")]
+        self.tool("replace")["execute"](
+            "t2",
+            {"path": "a.txt", "remove_from": second, "remove_to": second, "text": "BETA"},
+            ctx=self.ctx(),
+        )
+        state = self.snapshot()
+        # Unchanged lines keep their anchor; the changed line gets a new one.
+        self.assertEqual(state["anchors"][0], first)
+        self.assertNotEqual(state["anchors"][1], second)
+
+    def test_anchors_are_stable_for_unchanged_lines_after_an_edit(self):
+        self.write_file("a.txt", "one\ntwo\nthree\n")
+        read = self.tool("read")["execute"]
+        before = [line.split("│", 1)[0] for line in self.text_of(read("t1", {"path": "a.txt"}, ctx=self.ctx())).split("\n")]
+        self.tool("replace")["execute"](
+            "t2",
+            {"path": "a.txt", "remove_from": before[1], "remove_to": before[1], "text": "TWO CHANGED"},
+            ctx=self.ctx(),
+        )
+        after = [line.split("│", 1)[0] for line in self.text_of(read("t3", {"path": "a.txt"}, ctx=self.ctx())).split("\n")]
+        self.assertEqual(after[0], before[0])
+        self.assertEqual(after[2], before[2])
+        self.assertNotEqual(after[1], before[1])
+if __name__ == "__main__":
+    unittest.main()
