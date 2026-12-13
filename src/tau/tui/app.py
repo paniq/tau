@@ -1904,6 +1904,7 @@ class InteractiveApp:
         self.previews: dict = {}
         self._running_calls: set = set()
         self._preview_lock = threading.Lock()
+        self._preview_gen = 0  # invalidation counter; node's previewGeneration
         self.renderer.previews = self.previews
         self.renderer.running_calls = self._running_calls
         self.transcript: List[str] = []  # rendered transcript lines (ANSI)
@@ -2082,19 +2083,22 @@ class InteractiveApp:
                     if entry is not None and entry.get("cancel") is not None:
                         entry["cancel"].set()
                     cancel = threading.Event()
+                    self._preview_gen += 1
+                    generation = self._preview_gen
                     self.previews[call_id] = {
                         "key": key,
                         "state": "pending",
                         "preview": None,
                         "cancel": cancel,
+                        "generation": generation,
                     }
                 threading.Thread(
                     target=self._run_preview,
-                    args=(call_id, name, key, args, preview_fn, cancel),
+                    args=(call_id, name, key, args, preview_fn, cancel, generation),
                     daemon=True,
                 ).start()
 
-    def _run_preview(self, call_id, name, key, args, preview_fn, cancel):
+    def _run_preview(self, call_id, name, key, args, preview_fn, cancel, generation):
         """Off-thread preview worker; `cancel` doubles as the debounce delay."""
         signal = _PreviewSignal(cancel)
         cancel.wait(self.PREVIEW_DEBOUNCE)
@@ -2111,7 +2115,7 @@ class InteractiveApp:
             return
         with self._preview_lock:
             entry = self.previews.get(call_id)
-            if entry is None or entry.get("key") != key:
+            if entry is None or entry.get("key") != key or entry.get("generation") != generation:
                 return
             entry["preview"] = result if isinstance(result, dict) else None
             entry["state"] = "done"
@@ -2122,6 +2126,8 @@ class InteractiveApp:
             entry = self.previews.get(call_id)
             if entry is None:
                 return
+            self._preview_gen += 1
+            entry["generation"] = self._preview_gen
             cancel = entry.get("cancel")
             if cancel is not None:
                 cancel.set()

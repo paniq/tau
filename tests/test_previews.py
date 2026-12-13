@@ -311,11 +311,12 @@ class PreviewSchedulerTest(ExtensionTestCase):
             previews={},
             _running_calls=set(),
             _preview_lock=threading.Lock(),
+            _preview_gen=0,
             PREVIEW_DEBOUNCE=0.0,
             dirty=0,
         )
         app._mark_dirty = lambda: setattr(app, "dirty", app.dirty + 1)
-        app._run_preview = lambda call_id, name, key, args, fn, cancel: InteractiveApp._run_preview(app, call_id, name, key, args, fn, cancel)
+        app._run_preview = lambda call_id, name, key, args, fn, cancel, generation: InteractiveApp._run_preview(app, call_id, name, key, args, fn, cancel, generation)
         app._schedule = lambda messages: InteractiveApp._schedule_tool_previews(app, messages)
         return app
 
@@ -381,10 +382,42 @@ class PreviewSchedulerTest(ExtensionTestCase):
             return {"diff": "x"}
 
         app = self.make_app(renderers={"replace": {"preview": preview_fn}})
-        app.previews["c1"] = {"key": "{}", "state": "pending", "preview": None, "cancel": cancel}
-        InteractiveApp._run_preview(app, "c1", "replace", "{}", {"path": "a.txt"}, preview_fn, cancel)
+        app.previews["c1"] = {"key": "{}", "state": "pending", "preview": None, "cancel": cancel, "generation": 1}
+        InteractiveApp._run_preview(app, "c1", "replace", "{}", {"path": "a.txt"}, preview_fn, cancel, 1)
         self.assertEqual(ran, [])
 
+    def test_cancel_preview_bumps_the_generation(self):
+        app = self.make_app()
+        cancel = threading.Event()
+        app.previews["c1"] = {"key": "{}", "state": "pending", "preview": None, "cancel": cancel, "generation": 1}
+        app._preview_gen = 1  # the entry's generation came from this counter
+        InteractiveApp._cancel_preview(app, "c1")
+        self.assertTrue(cancel.is_set())
+        self.assertNotEqual(app.previews["c1"]["generation"], 1)
+
+    def test_stale_generation_result_is_not_applied(self):
+        # The race the generation counter closes: the worker passes its
+        # cancel check, then the entry is invalidated before it takes the
+        # lock. The computed result must not land on the entry.
+        ran = []
+
+        def preview_fn(args, cwd, signal):
+            ran.append(True)
+            return {"diff": "stale"}
+
+        app = self.make_app(renderers={"replace": {"preview": preview_fn}})
+        app.previews["c1"] = {
+            "key": "{}",
+            "state": "pending",
+            "preview": None,
+            "cancel": threading.Event(),
+            "generation": 1,
+        }
+        app.previews["c1"]["generation"] = 5  # an invalidation bump, cancel not set
+        InteractiveApp._run_preview(app, "c1", "replace", "{}", {"path": "a.txt"}, preview_fn, app.previews["c1"]["cancel"], 1)
+        self.assertEqual(ran, [True])
+        self.assertIsNone(app.previews["c1"]["preview"])
+        self.assertEqual(app.previews["c1"]["state"], "pending")
     def test_preview_signal_reflects_the_event(self):
         event = threading.Event()
         signal = _PreviewSignal(event)
