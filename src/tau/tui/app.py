@@ -667,12 +667,13 @@ class KeyParser:
             info = {"button": button, "col": col, "row": row}
             if final == "m":
                 return ("mouse_release", info)
-            if button == 35:
+            if button in (64, 65):
+                return ("wheel_up" if button == 64 else "wheel_down", info)
+            if button & 32:
+                # Motion keeps the upper-case M and marks itself with bit 5 (32):
+                # 3 is hover with no button down, 0-2 a drag of that button.
+                info["button"] = button & 3
                 return ("mouse_motion", info)
-            if button == 64:
-                return ("wheel_up", info)
-            if button == 65:
-                return ("wheel_down", info)
             return ("mouse_press", info)
         # CSI parameter and intermediate bytes are 0x20-0x3F, which includes the
         # ">" of a keyboard-protocol request and the "?" of a terminal's reply.
@@ -2005,6 +2006,7 @@ class InteractiveApp:
         self._overlay_filter = ""
         self._compacting = False
         self._mouse_sel: Optional[dict] = None
+        self._mouse_button: Optional[int] = None
         self._tree_filter = "default"
         self._slash_kind: Optional[str] = None
         self._slash_selected = 0
@@ -2744,9 +2746,10 @@ class InteractiveApp:
             if line_idx == s_line:
                 text = text[s_col:]
             if line_idx == e_line:
-                text = text[: e_col + 1]
+                text = text[:e_col]
             parts.append(text)
-        text = "\n".join(parts).strip()
+        # Copy exactly what is selected, indentation and trailing blank lines included.
+        text = "\n".join(parts)
         if not text:
             return
         for cmd in (["xclip", "-selection", "clipboard"], ["wl-copy"], ["pbcopy"]):
@@ -3004,16 +3007,22 @@ class InteractiveApp:
                 abs_line = self._last_start + row
                 col = info.get("col", 1) - 1
                 self._mouse_sel = {"start": (abs_line, col), "end": (abs_line, col)}
+                self._mouse_button = 0
             elif info.get("button") == 0:
                 self._mouse_sel = None
+            self._mouse_button = info.get("button")
         elif key == "mouse_motion":
             sel = self._mouse_sel
             row = info.get("row", 0) - 1
-            if sel is not None and 0 <= row < self._last_th:
-                sel["end"] = (self._last_start + row, info.get("col", 1) - 1)
+            # Only a held button extends the selection; hover motion (button 3) must
+            # not drag a released selection around.
+            if sel is not None and self._mouse_button is not None and self._mouse_button < 3:
+                if 0 <= row < self._last_th:
+                    sel["end"] = (self._last_start + row, info.get("col", 1) - 1)
         elif key == "mouse_release":
+            self._mouse_button = None
             # Left release copies the selection (copy-on-select, like the original).
-            if info.get("button") == 32 and self._mouse_sel is not None:
+            if info.get("button") == 0 and self._mouse_sel is not None:
                 self._copy_selection()
         elif key == "escape":
             if self._slash_menu:
