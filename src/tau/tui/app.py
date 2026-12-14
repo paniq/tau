@@ -2824,13 +2824,7 @@ class InteractiveApp:
         text = "\n".join(parts)
         if not text:
             return
-        for cmd in (["xclip", "-selection", "clipboard"], ["wl-copy"], ["pbcopy"]):
-            try:
-                subprocess.run(cmd, input=text, text=True, timeout=5, capture_output=True)
-                self.status_text = "copied"
-                return
-            except (OSError, subprocess.SubprocessError):
-                continue
+        self._copy_to_clipboard(text)
 
     def _copy_clipboard(self):
         # app.message.copy: copy the selection if there is one, else the last assistant message.
@@ -2855,10 +2849,15 @@ class InteractiveApp:
     def _copy_to_clipboard(self, text: str):
         for cmd in (["xclip", "-selection", "clipboard"], ["wl-copy"], ["pbcopy"]):
             try:
-                subprocess.run(cmd, input=text, text=True, timeout=5, capture_output=True)
+                # Fire and forget: xclip forks a child that owns the selection and
+                # keeps the inherited stdout/stderr pipes open, so waiting for EOF
+                # (capture_output) would block this thread until the timeout.
+                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+                proc.stdin.write(text.encode())
+                proc.stdin.close()
                 self.status_text = "copied"
                 return
-            except (OSError, subprocess.SubprocessError):
+            except OSError:
                 continue
 
     def _run_bash(self, command: str, exclude: bool):
