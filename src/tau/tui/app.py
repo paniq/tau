@@ -41,7 +41,7 @@ CSI = "\x1b["
 _visible_width = visible_width
 
 
-_ESCAPE_RE = None
+_ESCAPE_RE = re.compile(r"\x1b\[[\x20-\x2f]*[\x30-\x3f]*[@-~]|\x1b\][^\x07]*\x07|\x1b[@-Z\\-_]")
 
 
 def _cursor_styled(line: str, col: int) -> str:
@@ -122,6 +122,75 @@ def _truncate_to_width(text: str, width: int) -> str:
     result.append("\x1b[0m")
     return "".join(result)
 
+
+
+def _break_token(text: str, width: int) -> List[str]:
+    """Break one token over lines, counting visible width only.
+
+    Escape sequences ride along with the chunk they open, so a cut never
+    lands inside a sequence even though the token carries styling.
+    """
+    chunks: List[str] = []
+    current = ""
+    used = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] == "\x1b":
+            m = _ESCAPE_RE.match(text, i)
+            if m:
+                current += m.group(0)
+                i = m.end()
+                continue
+        char = text[i]
+        char_width = _visible_width(char)
+        if used + char_width > width:
+            chunks.append(current)
+            current, used = "", 0
+        current += char
+        used += char_width
+        i += 1
+    if current:
+        chunks.append(current)
+    return chunks or [text]
+
+
+def _wrap_tool_line(text: str, width: int) -> List[str]:
+    """Wrap a tool call line over words.
+
+    Breaks happen at word boundaries; a token longer than `width` is broken by
+    `_break_token` instead of being truncated away.
+    """
+    if _visible_width(text) <= width:
+        return [text]
+    lines: List[str] = []
+    current = ""
+    pending_ws = ""
+    for token in re.split(r"(\s+)", text):
+        if not token:
+            continue
+        if token.isspace():
+            pending_ws = token
+            continue
+        if _visible_width(token) > width:
+            if current:
+                lines.append(current)
+                current = ""
+            chunks = _break_token(token, width)
+            lines.extend(chunks[:-1])
+            current = chunks[-1]
+            pending_ws = ""
+            continue
+        if current and _visible_width(current) + _visible_width(pending_ws) + _visible_width(token) > width:
+            lines.append(current)
+            current = token
+            pending_ws = ""
+        else:
+            current += pending_ws + token
+            pending_ws = ""
+    if current:
+        lines.append(current)
+    return lines or [text]
 
 class Terminal:
     def __init__(self):
@@ -1334,9 +1403,12 @@ class TranscriptRenderer:
             "execution_started": result is None and call_id in self.running_calls,
             "preview": self.previews.get(call_id, {}).get("preview") if result is None else None,
         }
-        # A multi-line command (heredocs, chained lines) arrives as one string;
-        # the frame writer emits bare LFs inside it, so split into frame lines.
-        content_lines = self._format_tool_call_line(name, args, context).split("\n")
+        # A multi-line command (heredocs, chained lines) arrives as one string; split
+        # into frame lines, then wrap each over words: call lines are the one place
+        # the frame writer would otherwise cut mid-word at the right edge.
+        content_lines = []
+        for raw in self._format_tool_call_line(name, args, context).split("\n"):
+            content_lines.extend(_wrap_tool_line(raw, max(1, width - 2)))
         if name == "edit" and result is not None and not is_error:
             details = _get_field(result, "details") or {}
             diff_text = details.get("diff") if isinstance(details, dict) else getattr(details, "diff", None)
