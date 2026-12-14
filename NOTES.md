@@ -54,7 +54,7 @@ New features are planned in `PLAN.md`, one plan per feature.
 
 ## 3. How to verify
 
-- Tests: `.venv/bin/python -m unittest discover -s tests -t .` (408 tests, ~1s).
+- Tests: `.venv/bin/python -m unittest discover -s tests -t .` (~1s).
 - Lint: `.venv/bin/ruff check src extensions tests` (config in `pyproject.toml`; F401 and
   friends are deliberately ignored — see the comments there).
 - Non-interactive sanity: `tau --model local-llama-cpp/llama-cpp-ti -p "say OK"` and
@@ -65,6 +65,15 @@ New features are planned in `PLAN.md`, one plan per feature.
 - Test server: `local-llama-cpp` at `http://localhost:8080/v1` (model id `llama-cpp-ti`).
   The settings default `remote-llama-cpp` at `:8081` is down, so tests must pass
   `--model local-llama-cpp/llama-cpp-ti`.
+- Real-terminal client behavior (mouse selection, SGR mouse sequences, clipboard, kitty
+  graphics): serve the TUI through `ttyd` and drive it with playwright. ttyd's web front
+  end is xterm.js, which speaks the same escape protocols a native terminal does, so the
+  input path is real end to end:
+  `ttyd -p 7682 -i 127.0.0.1 -W bash -lc 'cd <proj> && exec tau'`, then chromium opens
+  `http://127.0.0.1:7682/` and `page.mouse` / `page.keyboard` / `page.screenshot()` drive
+  and capture it. ttyd and playwright are already installed; no system changes needed.
+- Do not reach for XTEST, xdotool, Xvfb or ImageMagick `import`: synthetic X input never
+  reaches mutter on this machine, and the XWayland root cannot be screenshotted either.
 
 ## 4. Decisions already made (do not re-litigate without being asked)
 
