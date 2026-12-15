@@ -14,6 +14,7 @@ from typing import Callable, Optional
 from ..ai.event_stream import AbortSignal
 from ..ai.transcript import get_current_system_message
 from ..ai.progress import StreamProgress
+from ..ai.text import content_text
 from ..ai.types import ImageContent, TextContent, now_ms
 from ..agent_core.agent import Agent
 from ..agent_core.agent_loop import AgentTool
@@ -425,6 +426,24 @@ class AgentSession:
 
     def steer(self, message) -> None:
         self.agent.steer(message)
+
+    def follow_up(self, message) -> None:
+        self.agent.follow_up(message)
+
+    def queued_messages(self) -> list:
+        """Everything waiting to be delivered, as ("steering" | "follow-up", text)."""
+        out = []
+        for kind, queue in (("steering", self.agent.steering_queue), ("follow-up", self.agent.follow_up_queue)):
+            for message in queue.peek():
+                content = message.get("content") if isinstance(message, dict) else getattr(message, "content", None)
+                out.append((kind, content_text(content or [])))
+        return out
+
+    def clear_queued_messages(self) -> list:
+        """Take everything out of both queues and hand it back for redelivery."""
+        queued = self.queued_messages()
+        self.agent.clear_all_queues()
+        return queued
 
     def abort(self) -> None:
         self.agent.abort()

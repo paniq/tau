@@ -2179,7 +2179,6 @@ class InteractiveApp:
             self.streaming_message = None
             self._refresh_transcript()
             if etype == "agent_end":
-                self._drain_queue()
                 self._maybe_auto_compact()
                 self._active_tools.clear()
     def _refresh_transcript(self):
@@ -3414,10 +3413,10 @@ class InteractiveApp:
         if not text:
             return
         self.editor.clear()
-        self.history.append(text)
-        self.history_index = None
         if self._running_flag:
-            self._queued.append(text)
+            self.session.follow_up(
+                {"role": "user", "content": [{"type": "text", "text": text}], "timestamp": _now()}
+            )
             self.status_text = "queued"
         else:
             images = self._pending_images or None
@@ -3428,25 +3427,25 @@ class InteractiveApp:
         self._refresh_transcript()
         self._mark_dirty()
 
+    def _queued_messages(self) -> List[Tuple[str, str]]:
+        getter = getattr(self.session, "queued_messages", None)
+        return list(getter()) if getter else []
+
     def _dequeue(self):
-        if not self._queued:
+        """app.message.dequeue: pull everything queued back into the editor."""
+        getter = getattr(self.session, "clear_queued_messages", None)
+        restored = list(getter()) if getter else []
+        if not restored:
+            self.status_text = "No queued messages to restore"
             return
-        restored = "\n".join(self._queued)
-        self._queued = []
-        self.editor.lines = restored.split("\n")
-        self.editor.row = len(self.editor.lines) - 1
-        self.editor.col = len(self.editor.lines[-1])
+        queued_text = "\n\n".join(text for _, text in restored)
+        current_text = self.editor.text()
+        combined = "\n\n".join(part for part in (queued_text, current_text) if part.strip())
+        self.editor.set_text(combined)
+        count = len(restored)
+        self.status_text = f"Restored {count} queued message{'s' if count > 1 else ''} to editor"
         self._update_slash_menu()
         self._mark_dirty()
-
-    def _drain_queue(self):
-        if not self._queued or self._running_flag:
-            return
-        text = self._queued.pop(0)
-        self._refresh_transcript()
-        self._mark_dirty()
-        self._worker = threading.Thread(target=self._run_worker, args=(text,), daemon=True)
-        self._worker.start()
 
     def _toggle_search(self):
         if self._search is None:
@@ -3487,11 +3486,16 @@ class InteractiveApp:
         self.renderer._search_query = self._search or None
 
     def _pending_lines(self, width: int) -> List[str]:
+        """Messages waiting on the running turn, plus the in-session search line."""
         t = self.theme
         lines = []
-        for text in self._queued:
-            shown = text if _visible_width(text) <= width - 12 else text[: width - 12] + "…"
-            lines.append(t.style(" queued ▸ " + shown, fg="dim"))
+        queued = self._queued_messages()
+        if queued:
+            lines.append("")
+            for kind, text in queued:
+                label = "Steering" if kind == "steering" else "Follow-up"
+                lines.append(t.fg("dim", _truncate_to_width(f"{label}: {text}", width)))
+            lines.append(t.fg("dim", " ↳ Alt+Up to edit all queued messages"))
         if self._search is not None:
             count = len(self._search_positions())
             label = f" search: {self._search}"
@@ -4035,6 +4039,7 @@ class InteractiveApp:
             lines.append(f"  {name:<12} {desc}")
         lines.append("")
         lines.append("Enter sends · Ctrl+J or Shift+Enter newline · Alt+Enter queues a follow-up")
+        lines.append("Alt+Up restores queued messages into the input")
         lines.append("Ctrl+C interrupt · Ctrl+D quit · Ctrl+L model · Shift+Tab thinking")
         lines.append("Ctrl+Home / Ctrl+End jump to the top / bottom of the output")
         self.transcript = [self.theme.style(line, fg="text") for line in lines]
