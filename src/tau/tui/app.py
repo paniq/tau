@@ -1402,6 +1402,9 @@ class TranscriptRenderer:
             "expanded": self.expanded,
             "execution_started": result is None and call_id in self.running_calls,
             "preview": self.previews.get(call_id, {}).get("preview") if result is None else None,
+            # While the model is still streaming the arguments, a key that has not
+            # arrived yet is not missing: it is unfinished.
+            "arguments_final": result is not None or call_id in self.running_calls,
         }
         # A multi-line command (heredocs, chained lines) arrives as one string; split
         # into frame lines, then wrap each over words: call lines are the one place
@@ -1455,20 +1458,29 @@ class TranscriptRenderer:
                 render_context = dict(context or {})
                 # Extensions may decorate the built-in line instead of replacing it,
                 # which keeps hyperlinks and arg formatting in one place.
-                render_context.setdefault("builtin_call_line", lambda: self._builtin_tool_call_line(name, args))
+                render_context.setdefault(
+                    "builtin_call_line", lambda: self._builtin_tool_call_line(name, args, render_context)
+                )
                 rendered = ext(args, self.theme, render_context)
                 if isinstance(rendered, str) and rendered:
                     return rendered
             except Exception:
                 pass
-        return self._builtin_tool_call_line(name, args)
+        return self._builtin_tool_call_line(name, args, context)
 
-    def _builtin_tool_call_line(self, name: str, args: dict) -> str:
+    def _builtin_tool_call_line(self, name: str, args: dict, context: Optional[dict] = None) -> str:
         """Port of the per-tool renderCall formats (core/tools/renderers/*)."""
         t = self.theme
+        # A tool call whose arguments are still streaming has keys that simply have not
+        # arrived yet; only a finished call can have an argument that is really wrong.
+        drafting = not (context or {}).get("arguments_final", True)
+
+        def invalid(text: str) -> str:
+            return t.fg("toolOutput", "...") if drafting else t.fg("error", text)
+
         def path_display(raw, empty_fallback: Optional[str] = None):
             if raw is None:
-                return t.fg("error", "[invalid arg]")
+                return invalid("[invalid arg]")
             value = raw or empty_fallback
             if not value:
                 return t.fg("toolOutput", "...")
@@ -1483,7 +1495,7 @@ class TranscriptRenderer:
         title = lambda text: t.bold(t.fg("toolTitle", text))
         if name == "bash":
             command = arg_str(args.get("command"))
-            command_display = "[invalid arg]" if command is None else (command or t.fg("toolOutput", "..."))
+            command_display = invalid("[invalid arg]") if command is None else (command or t.fg("toolOutput", "..."))
             line = title(f"$ {command_display}")
             timeout = args.get("timeout")
             if timeout:
@@ -1510,7 +1522,7 @@ class TranscriptRenderer:
             raw_path = arg_str(args.get("path"))
             path = "." if raw_path == "" else raw_path
             text = title("grep") + " "
-            text += "[invalid arg]" if pattern is None else t.fg("accent", f"/{pattern or ''}/")
+            text += invalid("[invalid arg]") if pattern is None else t.fg("accent", f"/{pattern or ''}/")
             text += t.fg("toolOutput", f" in {'.' if path is None or path == '' else path}")
             if args.get("glob"):
                 text += t.fg("toolOutput", f" ({args['glob']})")
@@ -1522,7 +1534,7 @@ class TranscriptRenderer:
             raw_path = arg_str(args.get("path"))
             path = "." if raw_path in (None, "") else raw_path
             text = title("find") + " "
-            text += "[invalid arg]" if pattern is None else t.fg("accent", pattern or "")
+            text += invalid("[invalid arg]") if pattern is None else t.fg("accent", pattern or "")
             text += t.fg("toolOutput", f" in {path}")
             if args.get("limit") is not None:
                 text += t.fg("toolOutput", f" (limit {args['limit']})")
