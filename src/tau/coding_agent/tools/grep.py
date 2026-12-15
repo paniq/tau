@@ -14,6 +14,9 @@ from .path_utils import resolve_to_cwd
 from .truncate import DEFAULT_MAX_BYTES, GREP_MAX_LINE_LENGTH, format_size, truncate_head, truncate_line
 
 DEFAULT_LIMIT = 100
+# How much of ripgrep's stderr to keep for the error message. The pipe is drained
+# either way; only the retained text is capped.
+STDERR_CAPTURE_LIMIT = 64 * 1024
 
 GREP_SCHEMA = {
     "type": "object",
@@ -152,6 +155,28 @@ def create_grep_tool(cwd: str):
         if signal_ is not None:
             signal_.addEventListener(on_abort)
 
+        # ripgrep reports every file it cannot read on stderr, one line each. Enough of
+        # them fill the pipe buffer, and a child blocked on stderr never closes stdout,
+        # so the two sides deadlock unless stderr is pumped while stdout is read.
+        stderr_chunks: list = []
+        stderr_bytes = 0
+
+        def drain_stderr():
+            nonlocal stderr_bytes
+            try:
+                while True:
+                    chunk = child.stderr.read()
+                    if not chunk:
+                        break
+                    if stderr_bytes < STDERR_CAPTURE_LIMIT:
+                        stderr_chunks.append(chunk)
+                        stderr_bytes += len(chunk)
+            except (OSError, ValueError):
+                pass
+
+        stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
+        stderr_thread.start()
+
         try:
             for raw_line in child.stdout:
                 if done:
@@ -195,17 +220,26 @@ def create_grep_tool(cwd: str):
                     except OSError:
                         pass
                     break
-            stderr_text = child.stderr.read().decode("utf-8", errors="replace") if child.stderr else ""
             code = child.wait()
+        except BaseException:
+            # Never leave ripgrep running against closed pipes.
+            done = True
+            try:
+                child.kill()
+            except OSError:
+                pass
+            raise
         finally:
             if signal_ is not None:
                 signal_.removeEventListener(on_abort)
-            try:
-                child.stdout.close()
-                child.stderr.close()
-            except OSError:
-                pass
+            stderr_thread.join(timeout=2)
+            for pipe in (child.stdout, child.stderr):
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
 
+        stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
         if signal_ is not None and signal_.aborted:
             raise RuntimeError("Operation aborted")
         if code != 0 and code != 1 and not done:
