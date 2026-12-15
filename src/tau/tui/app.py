@@ -31,6 +31,7 @@ from typing import List, Optional, Tuple
 from .markdown import _split_wrappable, _split_wrappable_spans
 from .theme import Theme, load_theme, visible_width
 from .tree import TreeSelector
+from ..coding_agent.open_browser import open_browser
 from ..coding_agent.tools.truncate import DEFAULT_MAX_BYTES, format_size
 
 # ANSI helpers -----------------------------------------------------------------
@@ -277,6 +278,37 @@ def _osc8_link(styled: str, raw_path: str, cwd: str) -> str:
 
 def _strip_ansi(text: str) -> str:
     return re.sub(r"\x1b\[[\x20-\x2f]*[\x30-\x3f]*[@-~]|\x1b\][^\x07]*\x07|\x1b[@-Z\\-_]", "", text)
+
+
+def _osc8_link_at_column(line: str, column: int) -> Optional[str]:
+    """The OSC 8 hyperlink covering visible column `column`, or None.
+
+    Port of getOsc8LinkAtColumn: walk the styled line, track the link opened by
+    each OSC 8 sequence, and report the link active at the column. Every
+    printable character counts as one cell, matching visible_width.
+    """
+    active_url: Optional[str] = None
+    col = 0
+    i = 0
+    n = len(line)
+    while i < n:
+        if line[i] == "\x1b":
+            m = _ESCAPE_RE.match(line, i)
+            if m:
+                seq = m.group(0)
+                if seq.startswith("\x1b]8;"):
+                    body = seq[4:]
+                    if body.endswith("\x07") or body.endswith("\\"):
+                        body = body[:-1]
+                    url = body.split(";", 1)[1] if ";" in body else ""
+                    active_url = url or None
+                i = m.end()
+                continue
+        if col == column:
+            return active_url
+        col += 1
+        i += 1
+    return None
 
 
 def _kitty_support() -> bool:
@@ -1977,7 +2009,9 @@ class TranscriptRenderer:
     def _markdown_link(self, text: str, url: str) -> str:
         t = self.theme
         styled = t.style(text, fg="mdLink", underline=True)
-        return _osc8_link(styled, url, self.cwd)
+        # The URL goes out verbatim; _osc8_link is for file paths and would
+        # mangle http(s) URLs into file:// paths under the cwd.
+        return f"\x1b]8;;{url}\x07{styled}\x1b]8;;\x07"
 
 # Application ----------------------------------------------------------------
 
@@ -2118,13 +2152,16 @@ class InteractiveApp:
         self._slash_lock = False
         self._transmitted: set = set()
         self._pending_images: list = []
-        self._queued: List[str] = []
         self._search: Optional[str] = None
         self._search_pos = 0
         self._overlay_filter = ""
         self._compacting = False
         self._mouse_sel: Optional[dict] = None
         self._mouse_button: Optional[int] = None
+        # OSC 8 link armed by a mouse press; a release without dragging opens it.
+        self._pressed_url: Optional[str] = None
+        # Last rendered frame rows, for hit-testing OSC 8 links on mouse clicks.
+        self._last_frame: List[str] = []
         self._tree_filter = "default"
         self._slash_kind: Optional[str] = None
         self._slash_selected = 0
@@ -2627,6 +2664,8 @@ class InteractiveApp:
         frame.extend(menu_lines)
         frame.extend(editor_lines)
         frame.extend(footer)
+        # Kept for mouse hit-testing: row i of the frame is screen row i.
+        self._last_frame = frame
 
         out = [f"{CSI}H"]
         if _kitty_support() and self.renderer._placements:
@@ -3096,25 +3135,33 @@ class InteractiveApp:
         elif key == "wheel_down":
             self._scroll_by(3)
         elif key == "mouse_press":
-            # Click on a thinking block toggles its visibility (the original's
-            # MouseRegion around the thinking component).
             row = info.get("row", 0) - 1
+            col = info.get("col", 1) - 1
             if info.get("button") == 0 and 0 <= row < self._last_th:
-                # _meta is indexed against the message transcript, which starts
-                # below the startup header in the viewport.
-                line = self._last_start + row - len(self._startup_lines)
-                meta = self.renderer._meta[line] if 0 <= line < len(self.renderer._meta) else None
-                if meta and meta.get("kind") == "thinking":
-                    run_key = (meta["msg"], meta["run"])
-                    shown = self.renderer._thinking_overrides.get(run_key, self.show_thinking)
-                    self.renderer._thinking_overrides[run_key] = not shown
-                    self._refresh_transcript()
+                # Mouse tracking is on, so the terminal never sees clicks: a press
+                # on an OSC 8 link arms it and a release without dragging opens it
+                # (the reference's pressedUrl + openUrl).
+                frame_line = self._last_frame[row] if row < len(self._last_frame) else ""
+                self._pressed_url = _osc8_link_at_column(frame_line, col)
+                if self._pressed_url is None:
+                    # Click on a thinking block toggles its visibility (the original's
+                    # MouseRegion around the thinking component).
+                    # _meta is indexed against the message transcript, which starts
+                    # below the startup header in the viewport.
+                    line = self._last_start + row - len(self._startup_lines)
+                    meta = self.renderer._meta[line] if 0 <= line < len(self.renderer._meta) else None
+                    if meta and meta.get("kind") == "thinking":
+                        run_key = (meta["msg"], meta["run"])
+                        shown = self.renderer._thinking_overrides.get(run_key, self.show_thinking)
+                        self.renderer._thinking_overrides[run_key] = not shown
+                        self._refresh_transcript()
                 abs_line = self._last_start + row
-                col = info.get("col", 1) - 1
                 self._mouse_sel = {"start": (abs_line, col), "end": (abs_line, col)}
                 self._mouse_button = 0
-            elif info.get("button") == 0:
-                self._mouse_sel = None
+            else:
+                self._pressed_url = None
+                if info.get("button") == 0:
+                    self._mouse_sel = None
             self._mouse_button = info.get("button")
         elif key == "mouse_motion":
             sel = self._mouse_sel
@@ -3124,11 +3171,23 @@ class InteractiveApp:
             if sel is not None and self._mouse_button is not None and self._mouse_button < 3:
                 if 0 <= row < self._last_th:
                     sel["end"] = (self._last_start + row, info.get("col", 1) - 1)
+                    if sel["end"] != sel["start"]:
+                        # Dragging past the press point turns the click into a selection.
+                        self._pressed_url = None
         elif key == "mouse_release":
             self._mouse_button = None
-            # Left release copies the selection (copy-on-select, like the original).
-            if info.get("button") == 0 and self._mouse_sel is not None:
-                self._copy_selection()
+            if info.get("button") == 0:
+                url = self._pressed_url
+                self._pressed_url = None
+                sel = self._mouse_sel
+                if url is not None and sel is not None and sel["start"] == sel["end"]:
+                    # A click on a link opens it instead of copying; the selection
+                    # is dropped first, like the reference.
+                    self._mouse_sel = None
+                    open_browser(url)
+                # Left release copies the selection (copy-on-select, like the original).
+                elif sel is not None:
+                    self._copy_selection()
         elif key == "escape":
             if self._slash_menu:
                 self._slash_menu = None
