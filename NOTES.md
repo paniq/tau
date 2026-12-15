@@ -65,13 +65,16 @@ New features are planned in `PLAN.md`, one plan per feature.
 - Test server: `local-llama-cpp` at `http://localhost:8080/v1` (model id `llama-cpp-ti`).
   The settings default `remote-llama-cpp` at `:8081` is down, so tests must pass
   `--model local-llama-cpp/llama-cpp-ti`.
-- Real-terminal client behavior (mouse selection, SGR mouse sequences, clipboard, kitty
-  graphics): serve the TUI through `ttyd` and drive it with playwright. ttyd's web front
-  end is xterm.js, which speaks the same escape protocols a native terminal does, so the
-  input path is real end to end:
+- Real-terminal client behavior (mouse selection, SGR mouse sequences, clipboard): serve
+  the TUI through `ttyd` and drive it with playwright. ttyd's web front end is xterm.js,
+  which speaks the same escape protocols a native terminal does, so the input path is real
+  end to end:
   `ttyd -p 7682 -i 127.0.0.1 -W bash -lc 'cd <proj> && exec tau'`, then chromium opens
   `http://127.0.0.1:7682/` and `page.mouse` / `page.keyboard` / `page.screenshot()` drive
   and capture it. ttyd and playwright are already installed; no system changes needed.
+  **Not for kitty graphics:** this ttyd build's bundled xterm.js has no image addon, so
+  kitty image escapes render as nothing (a raw transmit+placement shows no image in a
+  screenshot). Verify image placement against a real kitty terminal instead.
 - Do not reach for XTEST, xdotool, Xvfb or ImageMagick `import`: synthetic X input never
   reaches mutter on this machine, and the XWayland root cannot be screenshotted either.
 
@@ -106,6 +109,13 @@ New features are planned in `PLAN.md`, one plan per feature.
   cursor. Never `\x1b[J` first — that erases the frame. Truncation is ANSI-aware
   (`_truncate_to_width`). The prompt runs in a worker thread; session events set a dirty
   flag and the render loop redraws. Keep that architecture.
+- **Kitty graphics are floating overlays.** An image is not clipped to the text grid, so
+  the renderer must clip each placement to the transcript viewport itself: `_kitty_place`
+  crops with the kitty source-rectangle keys (y/h in pixels, r in display rows) and
+  `_viewport_image_placements` maps each image to the frame rows it shows. Frames are
+  wrapped in synchronized output (`?2026h`/`?2026l`) so the per-frame placement delete and
+  re-place never flash. Placement rides the cursor position (`C=1` keeps it there), so a
+  placement escape must be emitted while the cursor sits on the image's first visible row.
 - **Commit early and often.** `reference/` and `PLAN.md` are gitignored and absent from
   all history; nothing in them may appear in commits.
 - The venv is editable-installed: source edits take effect on the next `tau` invocation.
