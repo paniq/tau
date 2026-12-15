@@ -828,6 +828,9 @@ class Editor:
         self._undo: List[Tuple[List[str], int, int]] = []
         self._redo: List[Tuple[List[str], int, int]] = []
         self._clipboard: List[str] = []
+        # Columns per visual row, as the frame draws them; 0 means "no wrapping known",
+        # which keeps up/down on logical lines only.
+        self.wrap_width = 0
 
     def text(self) -> str:
         return "\n".join(self.lines)
@@ -1045,17 +1048,50 @@ class Editor:
             self.row += 1
             self.col = 0
 
-    def move_up(self, extend: bool = False):
-        self._start_move(extend)
-        if self.row > 0:
-            self.row -= 1
-            self.col = min(self.col, len(self.lines[self.row]))
+    def _wrap_starts(self, row: Optional[int] = None) -> List[int]:
+        """Column where each wrapped piece of a line begins, in line order."""
+        row = self.row if row is None else row
+        line = self.lines[row]
+        if not self.wrap_width or len(line) <= self.wrap_width:
+            return [0]
+        return [span_start for _, span_start in _split_wrappable_spans(line, _visible_width, self.wrap_width)]
 
-    def move_down(self, extend: bool = False):
+    def _visual_position(self) -> Tuple[int, int]:
+        """(logical row, which wrapped piece of it the caret is in)."""
+        starts = self._wrap_starts(self.row)
+        index = 0
+        for i, start in enumerate(starts):
+            if self.col >= start:
+                index = i
+        return self.row, index
+
+    def move_up(self, extend: bool = False) -> bool:
+        """One visual row up; False when the caret is already on the first one."""
         self._start_move(extend)
-        if self.row < len(self.lines) - 1:
-            self.row += 1
+        row, index = self._visual_position()
+        starts = self._wrap_starts(row)
+        if index > 0:
+            self.col = starts[index - 1] + (self.col - starts[index])
+            return True
+        if row > 0:
+            self.row = row - 1
             self.col = min(self.col, len(self.lines[self.row]))
+            return True
+        return False
+
+    def move_down(self, extend: bool = False) -> bool:
+        """One visual row down; False when the caret is already on the last one."""
+        self._start_move(extend)
+        row, index = self._visual_position()
+        starts = self._wrap_starts(row)
+        if index < len(starts) - 1:
+            self.col = starts[index + 1] + (self.col - starts[index])
+            return True
+        if row < len(self.lines) - 1:
+            self.row = row + 1
+            self.col = min(self.col, len(self.lines[self.row]))
+            return True
+        return False
 
     def word_left(self, extend: bool = False):
         self._start_move(extend)
@@ -2066,8 +2102,6 @@ class InteractiveApp:
         self._view_start: Optional[int] = None
         self._last_start = 0
         self._last_th = 0
-        self.history: List[str] = []
-        self.history_index: Optional[int] = None
         self.running = False
         self.should_exit = False
         self.status_text: Optional[str] = None
@@ -2686,6 +2720,8 @@ class InteractiveApp:
         # Without padding the caret needs a column of its own at the right edge; with
         # padding it may overflow into it.
         layout_width = max(1, content_width - (0 if padding else 1))
+        # Up/down follow the wrapped rows, so the editor needs the frame's column count.
+        ed.wrap_width = layout_width
         indent = " " * padding
         draw_fake_cursor = not self.session.settings_manager.show_hardware_cursor()
 
@@ -2925,8 +2961,6 @@ class InteractiveApp:
         self.editor.clear()
         if text.startswith("!"):
             # Bash mode: run the command directly; `!!` excludes it from context.
-            self.history.append(text)
-            self.history_index = None
             self.status_text = None
             exclude = text.startswith("!!")
             command = text[2:] if exclude else text[1:]
@@ -2946,8 +2980,6 @@ class InteractiveApp:
             self.editor.clear()
             self._mark_dirty()
             return
-        self.history.append(text)
-        self.history_index = None
         self.editor.clear()
         self._view_start = None
         self.status_text = None
@@ -2971,6 +3003,9 @@ class InteractiveApp:
         elif key == "tab":
             if self._slash_menu:
                 self._accept_slash()
+            else:
+                # No command menu: TAB asks for a path instead of completing one.
+                self._complete_path()
         elif key == "enter":
             if self._slash_menu:
                 kind = self._slash_kind
@@ -3012,29 +3047,17 @@ class InteractiveApp:
                 self.editor.move_right()
         elif key in ("up", "down"):
             mod = info.get("modifiers", 0)
-            if self._slash_menu and mod == 0:
-                if key == "up":
-                    self._slash_selected = max(0, self._slash_selected - 1)
-                else:
-                    self._slash_selected = min(len(self._slash_menu) - 1, self._slash_selected + 1)
+            if mod == 0:
+                self._navigate_vertical(key)
             elif mod == 4:
                 self.editor.doc_start() if key == "up" else self.editor.doc_end()
             elif mod == 5:
                 self.editor.doc_start(True) if key == "up" else self.editor.doc_end(True)
-            elif mod == 2:
-                # app.message.dequeue: restore queued follow-ups into the editor.
+            elif mod == 2 and key == "up":
+                # app.message.dequeue: alt+up restores everything queued.
                 self._dequeue()
             elif mod == 1:
                 self.editor.move_up(True) if key == "up" else self.editor.move_down(True)
-            elif key == "up":
-                if self.editor.row == 0:
-                    self._history_prev()
-                else:
-                    self.editor.move_up()
-            elif self.editor.row == len(self.editor.lines) - 1:
-                self._history_next()
-            else:
-                self.editor.move_down()
         elif key in ("home", "end"):
             mod = info.get("modifiers", 0)
             if mod == 4:
@@ -3166,54 +3189,55 @@ class InteractiveApp:
                 items.append((f"/{name}", (cmd.get("description") or "")[:60]))
         return items
 
+    def _navigate_vertical(self, key: str) -> None:
+        """Up/down with no modifier: walk the completion menu, else the editor.
+
+        At the first/last visual row the caret stays put; there is no history recall.
+        """
+        if self._slash_menu:
+            if key == "up":
+                self._slash_selected = max(0, self._slash_selected - 1)
+            else:
+                self._slash_selected = min(len(self._slash_menu) - 1, self._slash_selected + 1)
+            return
+        if key == "up":
+            self.editor.move_up()
+        else:
+            self.editor.move_down()
+
     def _text_before_caret(self) -> str:
         lines = self.editor.lines
         return "\n".join([*lines[: self.editor.row], lines[self.editor.row][: self.editor.col]])
 
+    def _word_before_caret(self) -> Tuple[str, bool]:
+        """The whitespace token the caret sits in, and whether it starts the line."""
+        upto = self.editor.lines[self.editor.row][: self.editor.col]
+        words = upto.split()
+        return (words[-1] if words else ""), len(words) == 1
+
     def _update_slash_menu(self):
+        """Open the command menu for a "/..." token that starts its line.
+
+        Paths are never completed as you type: TAB asks for them (_complete_path).
+        """
         # After a completion the menu stays closed until the token is edited again.
         if self._slash_lock:
             self._slash_menu = None
             return
-        line = self.editor.lines[self.editor.row]
-        upto = line[: self.editor.col]
-        words = upto.split()
-        word = words[-1] if words else ""
-        is_first_word = len(words) == 1
-        if word and word.startswith("/"):
-            if not is_first_word:
-                # Mid-line "/..." token: treat as a path, not a command.
-                self._slash_menu = self._path_candidates(word) or None
-                self._slash_kind = "path"
-                self._slash_selected = min(self._slash_selected, max(0, len(self._slash_menu or []) - 1))
-                return
-            token = word[1:]
-            candidates = self._slash_command_list()
-            if token:
-                filtered = [(n, d) for n, d in candidates if n[1:].startswith(token)]
-                if not filtered:
-                    filtered = self._fuzzy_matches(candidates, token)
-                if not filtered:
-                    # Looks like a path rather than a command name.
-                    self._slash_menu = self._path_candidates(word) or None
-                    self._slash_kind = "path"
-                    self._slash_selected = min(self._slash_selected, max(0, len(self._slash_menu or []) - 1))
-                    return
-            else:
-                filtered = candidates
-            self._slash_menu = filtered or None
-            self._slash_kind = "command"
-            self._slash_selected = min(self._slash_selected, max(0, len(filtered) - 1))
+        word, is_first_word = self._word_before_caret()
+        if not word.startswith("/") or not is_first_word:
+            self._slash_menu = None
+            self._slash_kind = None
+            self._slash_selected = 0
             return
-        if word and word[0] in "./~":
-            # File-path completion for a mid-line argument token.
-            self._slash_menu = self._path_candidates(word) or None
-            self._slash_kind = "path"
-            self._slash_selected = min(self._slash_selected, max(0, len(self._slash_menu or []) - 1))
-            return
-        self._slash_menu = None
-        self._slash_kind = None
-        self._slash_selected = 0
+        token = word[1:]
+        candidates = self._slash_command_list()
+        filtered = [(name, desc) for name, desc in candidates if name[1:].startswith(token)]
+        if token and not filtered:
+            filtered = self._fuzzy_matches(candidates, token)
+        self._slash_menu = filtered or None
+        self._slash_kind = "command" if filtered else None
+        self._slash_selected = min(self._slash_selected, max(0, len(filtered) - 1))
 
     def _fuzzy_matches(self, items: List[Tuple[str, str]], token: str) -> List[Tuple[str, str]]:
         lowered = token.lower()
@@ -3244,6 +3268,9 @@ class InteractiveApp:
             names = sorted(os.listdir(search_dir))
         except OSError:
             return []
+        home = os.path.expanduser("~")
+        # A "~/..." token completes to "~/...", not to the spelled-out home directory.
+        keeps_home = token.startswith("~") and (expanded == home or expanded.startswith(home + os.sep))
         out = []
         for name in names:
             if not tail and name.startswith("."):
@@ -3253,6 +3280,8 @@ class InteractiveApp:
             full = os.path.join(head, name) if head else name
             is_dir = os.path.isdir(os.path.join(search_dir, name))
             value = full + "/" if is_dir else full
+            if keeps_home:
+                value = "~" + value[len(home) :]
             label = name + "/" if is_dir else name
             out.append((value, label))
         return out[:20]
@@ -3276,16 +3305,37 @@ class InteractiveApp:
     def _accept_slash(self):
         if not self._slash_menu:
             return
-        name = self._slash_menu[self._slash_selected][0]
+        self._replace_word(self._slash_menu[self._slash_selected][0])
+
+    def _replace_word(self, value: str):
+        """Swap the token the caret sits in for `value`, then close the menu."""
         line = self.editor.lines[self.editor.row]
-        upto = line[: self.editor.col]
-        word_start = upto.rfind(" ") + 1
-        before = line[:word_start]
-        after = line[self.editor.col :]
-        self.editor.lines[self.editor.row] = before + name + after
-        self.editor.col = word_start + len(name)
+        word_start = line[: self.editor.col].rfind(" ") + 1
+        self.editor.lines[self.editor.row] = line[:word_start] + value + line[self.editor.col :]
+        self.editor.col = word_start + len(value)
         self._slash_menu = None
         self._slash_lock = True
+
+    def _complete_path(self):
+        """TAB with no menu open: complete the path token under the caret.
+
+        Only tokens that already look like paths ("./x", "~/x", "/x") are candidates;
+        a bare word in prose stays as it is.
+        """
+        if self._slash_lock:
+            return
+        word, _ = self._word_before_caret()
+        if not word or word[0] not in "./~":
+            return
+        candidates = self._path_candidates(word)
+        if len(candidates) == 1:
+            self._replace_word(candidates[0][0])
+            return
+        if candidates:
+            self._slash_menu = candidates
+            self._slash_kind = "path"
+            self._slash_selected = 0
+            self._mark_dirty()
 
     # -- session tree navigation
 
@@ -3934,28 +3984,6 @@ class InteractiveApp:
         head = t.fg("accent", value) if selected else value
         return prefix + head + t.fg("muted", spacing + description[:remaining])
 
-    def _history_prev(self):
-        if not self.history:
-            return
-        if self.history_index is None:
-            self.history_index = len(self.history) - 1
-        elif self.history_index > 0:
-            self.history_index -= 1
-        self.editor.lines = [self.history[self.history_index]]
-        self.editor.row = 0
-        self.editor.col = len(self.editor.lines[0])
-
-    def _history_next(self):
-        if self.history_index is None:
-            return
-        if self.history_index < len(self.history) - 1:
-            self.history_index += 1
-            self.editor.lines = [self.history[self.history_index]]
-            self.editor.row = 0
-            self.editor.col = len(self.editor.lines[0])
-        else:
-            self.history_index = None
-            self.editor.clear()
 
     # -- slash commands
 
@@ -4110,7 +4138,6 @@ class InteractiveApp:
                     pass
 
     def _submit_initial(self, text: str):
-        self.history.append(text)
         self._worker = threading.Thread(target=self._run_worker, args=(text,), daemon=True)
         self._worker.start()
 
