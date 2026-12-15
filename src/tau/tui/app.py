@@ -410,6 +410,45 @@ def _kitty_transmit(image_id: int, b64: str, cols: int, rows: int) -> str:
     return "".join(parts)
 
 
+def _kitty_place(image_id: int, cols: int, rows: int, hidden_top: int, visible_rows: int, px_height: int) -> str:
+    """Placement-only escape (a=p), cropped to the rows visible in the viewport.
+
+    Port of the reference's cropKittyImageLine. In the kitty protocol x/y/w/h select a
+    source rectangle in pixels and c/r give the display size in cells; here only a
+    vertical crop is needed, so y is the source top edge and h its height. With nothing
+    hidden and no rows cut this is the plain placement.
+    """
+    params = [f"i={image_id}", f"c={cols}", f"r={visible_rows}", "C=1", "q=2", "a=p"]
+    if px_height > 0 and rows > 0 and (hidden_top > 0 or visible_rows < rows):
+        source_y = (px_height * hidden_top) // rows
+        source_end = -(-(px_height * (hidden_top + visible_rows)) // rows)
+        source_h = max(1, min(px_height, source_end) - source_y)
+        params.append(f"y={source_y}")
+        params.append(f"h={source_h}")
+    return "\x1b_G" + ",".join(params) + "\x1b\\"
+
+
+def _viewport_image_placements(placements: dict, start: int, n_startup: int, transcript_height: int) -> dict:
+    """Map frame rows to the image placements that start on them, cropped to the viewport.
+
+    `placements` maps a transcript line to [(image_id, cols, rows)]; `start` is the
+    viewport's first row in the combined startup+transcript list. An image anchored
+    above the visible top shows its bottom slice, one running past the bottom is cut
+    there, and fully off-screen images are dropped. Returns
+    {frame_row: [(image_id, cols, rows, hidden_top, visible_rows)]}.
+    """
+    result: dict = {}
+    for trans_line, plist in placements.items():
+        for image_id, cols, rows in plist:
+            anchor_row = trans_line + n_startup - start
+            top = max(0, anchor_row)
+            bottom = min(transcript_height, anchor_row + rows)
+            if bottom <= top:
+                continue
+            result.setdefault(top, []).append((image_id, cols, rows, top - anchor_row, bottom - top))
+    return result
+
+
 # Chrome for the selector overlays: title, notice and hint per kind, taken from the
 # reference's selector components.
 _OVERLAY_TITLES = {
@@ -1239,6 +1278,8 @@ class TranscriptRenderer:
         self._placements: dict = {}
         self._collected: List[Tuple[int, int, int, int]] = []
         self._image_data: dict = {}
+        # Pixel size per image id, for cropping placements to the viewport.
+        self._image_px: dict = {}
         self._image_ids: dict = {}
         self._next_image_id = 1
 
@@ -1906,6 +1947,7 @@ class TranscriptRenderer:
         rows = max(1, min(30, round(h_px / cell_h)))
         image_id = self._image_id_for(raw)
         self._image_data[image_id] = data
+        self._image_px[image_id] = (w_px, h_px)
         return [""] * rows, [(image_id, cols, rows)]
 
     def _render_mermaid(self, source: str, width: int) -> List[List]:
@@ -2667,27 +2709,31 @@ class InteractiveApp:
         # Kept for mouse hit-testing: row i of the frame is screen row i.
         self._last_frame = frame
 
-        out = [f"{CSI}H"]
-        if _kitty_support() and self.renderer._placements:
-            # Drop placements from the previous frame; they are re-placed below. Only
-            # worth sending when there are any, since it is otherwise invisible noise.
-            # Delete placements only (d=a): d=A would free the transmitted image
-            # data, and every redraw frame would re-place a dead image id.
-            out.append("\x1b_Ga=d,d=a,q=2\x1b\\")
+        # Synchronized output: the terminal buffers everything up to ?2026l and paints
+        # once, so the placement delete + redraw + re-place below never show as a flash.
+        out = [f"{CSI}?2026h", f"{CSI}H"]
+        placements_at_row: dict = {}
+        if _kitty_support():
+            if self.renderer._placements:
+                # Drop placements from the previous frame; they are re-placed below. Only
+                # worth sending when there are any, since it is otherwise invisible noise.
+                # Delete placements only (d=a): d=A would free the transmitted image
+                # data, and every redraw frame would re-place a dead image id.
+                out.append("\x1b_Ga=d,d=a,q=2\x1b\\")
+            placements_at_row = _viewport_image_placements(
+                self.renderer._placements, start, len(self._startup_lines), transcript_height
+            )
         last = len(frame) - 1
         for i, line in enumerate(frame):
             if i < transcript_height:
-                # Placement keys are transcript-relative; the viewport starts at
-                # the startup lines, so shift the lookup back by their count.
-                for image_id, pcols, prows in self.renderer._placements.get(
-                    start + i - len(self._startup_lines), ()
-                ):
+                for image_id, pcols, prows, hidden_top, visible_rows in placements_at_row.get(i, ()):
                     if image_id not in self._transmitted:
                         self._transmitted.add(image_id)
                         out.append(
                             _kitty_transmit(image_id, self.renderer._image_data[image_id], pcols, prows)
                         )
-                    out.append(f"\x1b_Ga=p,q=2,C=1,c={pcols},r={prows},i={image_id}\x1b\\")
+                    px_h = self.renderer._image_px.get(image_id, (0, 0))[1]
+                    out.append(_kitty_place(image_id, pcols, prows, hidden_top, visible_rows, px_h))
             if self._mouse_sel and i < transcript_height:
                 abs_line = self._last_start + i
                 (s_line, s_col), (e_line, e_col) = self._mouse_sel["start"], self._mouse_sel["end"]
@@ -2709,6 +2755,7 @@ class InteractiveApp:
         cursor_row = transcript_height + len(pending_lines) + len(menu_lines) + caret_row + 1
         cursor_col = caret_col
         out.append(f"{CSI}{cursor_row + 1};{cursor_col + 1}H")
+        out.append(f"{CSI}?2026l")
         self.terminal.set_cursor_visible(self.session.settings_manager.show_hardware_cursor())
         self.terminal.write("".join(out))
 
