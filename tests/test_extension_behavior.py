@@ -132,7 +132,7 @@ class AutoReadTest(ExtensionTestCase):
         self.assertEqual(injection["files"], 1)
         self.assertEqual(injection["completeFiles"], 1)
         self.assertIn("=== a.txt ===", injection["text"])
-        self.assertIn("atsux│alpha", injection["text"])
+        self.assertRegex(injection["text"], r"(?m)^[a-z]{5}│alpha$")
 
     def test_an_empty_directory_injects_nothing(self):
         self.assertIsNone(self.auto_read.build_auto_read_all_injection(self.cwd, 10_000, "full", require_git=False))

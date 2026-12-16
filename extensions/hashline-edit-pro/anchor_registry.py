@@ -120,7 +120,8 @@ def _fresh_allocation(state: _Registry, path: str, lines, checksums) -> List[str
     Anything else gets a content-based anchor (xxh32 -> table index) with a probe around
     collisions, falling back to minting a free slot.
     """
-    from .hashline.hasher import xxh32, hash_source
+    from .hashline.hash import anchor_index
+    from .hashline.hasher import hash_source
     from .utils import get_cached
 
     anchor_count = alphabet.anchor_count()
@@ -141,7 +142,7 @@ def _fresh_allocation(state: _Registry, path: str, lines, checksums) -> List[str
             candidate = candidates[taken]
         else:
             c = get_cached(cache, line, hash_source)
-            base_idx = (xxh32(c) >> 14) % anchor_count
+            base_idx = anchor_index(c)
             for step in range(anchor_count):
                 idx = (base_idx + step * HASH_PROBE_STRIDE) % anchor_count
                 probe = alphabet.anchor_at(idx)

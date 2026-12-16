@@ -77,14 +77,22 @@ class AnchorAssignmentTest(ExtensionTestCase):
             self.assertRegex(anchor, r"^[a-z]{5}$")
             self.assertTrue(self.alphabet.is_valid_anchor(anchor))
 
-    def test_base_index_is_the_top_bits_of_xxh32_over_the_anchor_space(self):
+    def test_base_index_is_xxh32_over_the_whole_anchor_space(self):
         import xxhash
 
         line = "the quick brown fox"
-        expected_index = (xxhash.xxh32_intdigest(line.encode("utf-8"), 0) & 0xFFFFFFFF) >> 14
-        expected_index %= self.hash_mod.HASH_SPACE
+        digest = xxhash.xxh32_intdigest(line.encode("utf-8"), 0) & 0xFFFFFFFF
+        expected_index = digest % self.hash_mod.HASH_SPACE
         hashes = self.hash_mod._line_hashes_pure(line + "\n")
         self.assertEqual(hashes[0], self.alphabet.anchor_at(expected_index))
+
+    def test_anchors_reach_past_the_eighteenth_bit(self):
+        """The old ``>> 14`` confined every anchor to the first 19% of the table."""
+        lines = "\n".join(f"unique line {i}" for i in range(3000)) + "\n"
+        hashes = self.hash_mod._line_hashes_pure(lines)
+        self.assertEqual(len(set(hashes)), 3000)
+        table = self.alphabet._load_table()
+        self.assertGreater(max(table.index(anchor) // 5 for anchor in hashes), 262144)
 
     def test_identical_lines_get_different_anchors(self):
         hashes = self.hash_mod._line_hashes_pure("dup\ndup\ndup\n")
@@ -112,15 +120,15 @@ class AnchorAssignmentTest(ExtensionTestCase):
         self.assertEqual(
             hashes,
             [
-                "abbvp",  # empty line
-                "onoso",  # whitespace only
-                "bigde",  # plain
-                "bahua",  # trailing spaces (canonicalized away)
-                "dpfol",  # bare CR
-                "conrg",  # non-ASCII
-                "ccena",  # exactly 500 bytes
-                "rrpos",  # 540 bytes: same 500-byte hash source, different anchor
-                "accps",  # tab inside the line
+                "qeery",  # empty line
+                "gwama",  # whitespace only
+                "eqrus",  # plain
+                "mayew",  # trailing spaces (canonicalized away)
+                "ettab",  # bare CR
+                "piwas",  # non-ASCII
+                "vestx",  # exactly 500 bytes
+                "lvzem",  # 540 bytes: same 500-byte hash source, different anchor
+                "awaey",  # tab inside the line
             ],
         )
 

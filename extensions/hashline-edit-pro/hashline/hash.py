@@ -46,6 +46,15 @@ def _assign_hash(used: set, base_idx: int, hint: list) -> str:
     return anchor_at(next_idx)
 
 
+def anchor_index(source: str) -> int:
+    """The table index a line's content asks for, before collision probing.
+
+    The full xxh32 digest spans the table; the reference's ``>> 14`` kept only the top 18
+    bits, which confined every anchor to the first 19% of the alphabet.
+    """
+    return xxh32(source) % anchor_count()
+
+
 def _line_hashes_pure(content: str):
     lines = split_lines(content)
     hashes = []
@@ -54,7 +63,7 @@ def _line_hashes_pure(content: str):
     cache = {}
     for line in lines:
         c = get_cached(cache, line, hash_source)
-        base_idx = (xxh32(c) >> 14) % HASH_SPACE
+        base_idx = anchor_index(c)
         hashes.append(_assign_hash(used, base_idx, hint))
     return hashes
 
