@@ -13,9 +13,10 @@ python3 -m venv .venv
 .venv/bin/pip install -e .        # installs the `tau` console script
 .venv/bin/tau --help
 ```
-Optionally make it the system `tau`: the launcher at `~/.tau/agent/bin/tau` finds the
-Python port via `$TAU_PORT_TAU` or a `~/.tau/agent/port-tau` file containing the venv's
-tau path, and falls back to the preserved Node build.
+Optionally make it the system `tau`: run `tools/launcher/install.sh`, which installs
+the launcher to `~/.tau/agent/bin/tau` and writes a `~/.tau/agent/port-tau` pointer file
+with this checkout's venv path. The launcher also honors `$TAU_PORT_TAU` and falls back
+to the preserved Node build.
 
 ## Running
 
@@ -129,7 +130,8 @@ src/tau/
 docs/            documentation (extensions.md: writing Python extensions)
 extensions/      hashline-edit-pro, ported from the TypeScript original
 tests/           unittest suite (see above)
-tools/           development helpers: PTY capture and the port-vs-node screen diff
+tools/           development helpers: PTY capture, the port-vs-node screen diff, and
+                 launcher/ (the system-tau launcher and its install script)
 reference/       the superseded TypeScript original, kept for lookup only (gitignored;
                  never a spec for this build)
 ```

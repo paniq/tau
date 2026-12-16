@@ -1,0 +1,54 @@
+#!/bin/sh
+# tau launcher — Python port. Tracked in the tau repo at tools/launcher/tau;
+# install with tools/launcher/install.sh.
+# Resolves the Python port's tau executable, in order:
+#   1. $TAU_PORT_TAU — absolute path to a tau executable
+#   2. <agent dir>/port-tau — a file containing that path (written at install time)
+#   3. the backed-up Node launcher (tau-node) in this directory
+# The agent dir is derived from this script's real location, so nothing is
+# hardcoded to one machine or checkout.
+
+# Resolve this launcher's real directory (follow symlinks), like the original launcher.
+case "$0" in
+  */*) tau_launcher="$0" ;;
+  *) tau_launcher=$(command -v "$0") || exit 127 ;;
+esac
+while [ -L "$tau_launcher" ]; do
+  tau_link=$(readlink "$tau_launcher") || exit 1
+  case "$tau_link" in
+    /*) tau_launcher="$tau_link" ;;
+    *) tau_launcher=${tau_launcher%/*}/$tau_link ;;
+  esac
+done
+tau_dir=${tau_launcher%/*}
+tau_agent_dir=${tau_dir%/*}
+
+# Keep the managed Node bin on PATH for child processes (bash tool, npm), as the
+# original launcher did.
+tau_node_bin=${XDG_DATA_HOME:-$HOME/.local/share}/tau-node/current/bin
+if [ -x "$tau_node_bin/node" ]; then
+  PATH=$tau_node_bin:$PATH
+  export PATH
+fi
+
+# 1. Environment override.
+if [ -n "$TAU_PORT_TAU" ] && [ -x "$TAU_PORT_TAU" ]; then
+  exec "$TAU_PORT_TAU" "$@"
+fi
+
+# 2. Pointer file written at install time.
+if [ -r "$tau_agent_dir/port-tau" ]; then
+  IFS= read -r tau_py < "$tau_agent_dir/port-tau"
+  if [ -n "$tau_py" ] && [ -x "$tau_py" ]; then
+    exec "$tau_py" "$@"
+  fi
+  printf 'tau: port-tau points to a missing executable: %s\n' "$tau_py" >&2
+fi
+
+# 3. Fallback: the backed-up original Node launcher.
+if [ -x "$tau_dir/tau-node" ]; then
+  exec "$tau_dir/tau-node" "$@"
+fi
+
+echo "tau: Python port not configured. Set TAU_PORT_TAU or write the venv's tau path to $tau_agent_dir/port-tau; run tau-node for the Node build meanwhile." >&2
+exit 1

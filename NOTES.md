@@ -15,11 +15,13 @@ MCP, Python extensions, and a fullscreen TUI.
 - **Repo:** `~/tau`, branch `main`, remote `origin` = `git@github.com:paniq/tau.git`.
 - **Package:** `src/tau/` with `ai/`, `agent_core/`, `coding_agent/`, `tui/`, `mcp/`,
   `extensions/`. Editable-installed into `.venv/`.
-- **Installed as the system `tau`:** `~/.tau/agent/bin/tau` is a launcher that resolves
-  the Python port with nothing hardcoded: `$TAU_PORT_TAU`, else the `~/.tau/agent/port-tau`
-  pointer file (contains the venv's tau path), else the Node fallback. `~/bin/tau`
-  symlinks the launcher. The original Node build is preserved as `~/.tau/agent/bin/tau-node`
-  (rollback: `cp ~/.tau/agent/bin/tau-node ~/.tau/agent/bin/tau`).
+- **Installed as the system `tau`:** the launcher is tracked in the repo at
+  `tools/launcher/tau` and installed with `tools/launcher/install.sh` (copies it to
+  `~/.tau/agent/bin/tau`, writes the `~/.tau/agent/port-tau` pointer file with this
+  checkout's venv path). Resolution order: `$TAU_PORT_TAU`, else the pointer file, else
+  the Node fallback. `~/bin/tau` symlinks the launcher. The original Node build is
+  preserved as `~/.tau/agent/bin/tau-node` (rollback:
+  `cp ~/.tau/agent/bin/tau-node ~/.tau/agent/bin/tau`).
 
 ### Layout
 
