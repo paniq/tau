@@ -902,6 +902,9 @@ class Editor:
         # Columns per visual row, as the frame draws them; 0 means "no wrapping known",
         # which keeps up/down on logical lines only.
         self.wrap_width = 0
+        # Sticky column: the visual column a clamped vertical move carried away,
+        # restored by the next vertical move that can fit it.
+        self._preferred_visual_col: Optional[int] = None
 
     def text(self) -> str:
         return "\n".join(self.lines)
@@ -921,12 +924,14 @@ class Editor:
     def _restore(self, state) -> None:
         self.lines, self.row, self.col = state[0], state[1], state[2]
         self.sel_anchor = None
+        self._preferred_visual_col = None
 
     def _mutate(self) -> None:
         self._undo.append(self._state())
         if len(self._undo) > 200:
             self._undo.pop(0)
         self._redo.clear()
+        self._preferred_visual_col = None
 
     def undo(self) -> None:
         if not self._undo:
@@ -980,6 +985,7 @@ class Editor:
         self.sel_anchor = (0, 0)
         self.row = len(self.lines) - 1
         self.col = len(self.lines[self.row])
+        self._preferred_visual_col = None
 
     def _start_move(self, extend: bool) -> None:
         if extend:
@@ -987,6 +993,12 @@ class Editor:
                 self.sel_anchor = (self.row, self.col)
         else:
             self.sel_anchor = None
+
+    def _set_col(self, col: int) -> None:
+        """Set the caret column and forget any sticky visual column (the reference's
+        setCursorCol): every non-vertical move resets it."""
+        self.col = col
+        self._preferred_visual_col = None
 
     # -- basic movement
 
@@ -1106,63 +1118,101 @@ class Editor:
     def move_left(self, extend: bool = False):
         self._start_move(extend)
         if self.col > 0:
-            self.col -= 1
+            self._set_col(self.col - 1)
         elif self.row > 0:
             self.row -= 1
-            self.col = len(self.lines[self.row])
+            self._set_col(len(self.lines[self.row]))
 
     def move_right(self, extend: bool = False):
         self._start_move(extend)
         if self.col < len(self.lines[self.row]):
-            self.col += 1
+            self._set_col(self.col + 1)
         elif self.row < len(self.lines) - 1:
             self.row += 1
-            self.col = 0
+            self._set_col(0)
+        else:
+            # At the very end: remember the visual column so a later vertical move can
+            # restore it (the reference sets preferredVisualCol here).
+            vls = self._visual_lines()
+            i = self._find_visual_line_at(vls, self.row, self.col)
+            self._preferred_visual_col = self.col - vls[i][1]
 
-    def _wrap_starts(self, row: Optional[int] = None) -> List[int]:
-        """Column where each wrapped piece of a line begins, in line order."""
-        row = self.row if row is None else row
-        line = self.lines[row]
-        if not self.wrap_width or len(line) <= self.wrap_width:
-            return [0]
-        return [span_start for _, span_start in _split_wrappable_spans(line, _visible_width, self.wrap_width)]
+    def _visual_lines(self) -> List[Tuple[int, int, int]]:
+        """(logical row, start col, char length) per drawn row at the current wrap width.
+        With wrap_width 0 (nothing rendered yet) each logical line is one row."""
+        vls: List[Tuple[int, int, int]] = []
+        for i, line in enumerate(self.lines):
+            if self.wrap_width and line and _visible_width(line) > self.wrap_width:
+                for text, start in _split_wrappable_spans(line, _visible_width, self.wrap_width):
+                    vls.append((i, start, len(text)))
+            else:
+                vls.append((i, 0, len(line)))
+        return vls
 
-    def _visual_position(self) -> Tuple[int, int]:
-        """(logical row, which wrapped piece of it the caret is in)."""
-        starts = self._wrap_starts(self.row)
-        index = 0
-        for i, start in enumerate(starts):
-            if self.col >= start:
-                index = i
-        return self.row, index
+    def _find_visual_line_at(self, vls: List[Tuple[int, int, int]], row: int, col: int) -> int:
+        """Index of the drawn row holding a logical position. A row that is not the last
+        of its logical line cannot hold the caret at its end; the last one can."""
+        for i, (r, start, length) in enumerate(vls):
+            if r != row:
+                continue
+            offset = col - start
+            last_of_line = i == len(vls) - 1 or vls[i + 1][0] != r
+            if offset >= 0 and (offset < length or (last_of_line and offset == length)):
+                return i
+        return len(vls) - 1
+
+    def _vertical_move_column(self, current_visual_col: int, source_max: int, target_max: int) -> int:
+        """Sticky-column rules for one vertical move: carry the visual column over, but
+        clamp to the target row when it is too short, remembering the clamped-away column
+        so the next vertical move restores it."""
+        preferred = self._preferred_visual_col
+        in_middle = current_visual_col < source_max
+        target_too_short = target_max < current_visual_col
+        if preferred is None or in_middle:
+            if target_too_short:
+                self._preferred_visual_col = current_visual_col
+                return target_max
+            self._preferred_visual_col = None
+            return current_visual_col
+        if target_too_short or target_max < preferred:
+            return target_max
+        result = preferred
+        self._preferred_visual_col = None
+        return result
+
+    def _move_to_visual_line(self, vls: List[Tuple[int, int, int]], current_i: int, target_i: int) -> None:
+        cur_row, cur_start, cur_len = vls[current_i]
+        tgt_row, tgt_start, tgt_len = vls[target_i]
+        current_visual_col = self.col - cur_start
+        # Rows that are not the last of their logical line cannot host the caret at
+        # their end, so their max visual column is one short of the row's length.
+        cur_is_last = current_i == len(vls) - 1 or vls[current_i + 1][0] != cur_row
+        source_max = cur_len if cur_is_last else max(0, cur_len - 1)
+        tgt_is_last = target_i == len(vls) - 1 or vls[target_i + 1][0] != tgt_row
+        target_max = tgt_len if tgt_is_last else max(0, tgt_len - 1)
+        visual_col = self._vertical_move_column(current_visual_col, source_max, target_max)
+        self.row = tgt_row
+        self.col = min(tgt_start + visual_col, len(self.lines[tgt_row]))
 
     def move_up(self, extend: bool = False) -> bool:
         """One visual row up; False when the caret is already on the first one."""
         self._start_move(extend)
-        row, index = self._visual_position()
-        starts = self._wrap_starts(row)
-        if index > 0:
-            self.col = starts[index - 1] + (self.col - starts[index])
-            return True
-        if row > 0:
-            self.row = row - 1
-            self.col = min(self.col, len(self.lines[self.row]))
-            return True
-        return False
+        vls = self._visual_lines()
+        current = self._find_visual_line_at(vls, self.row, self.col)
+        if current == 0:
+            return False
+        self._move_to_visual_line(vls, current, current - 1)
+        return True
 
     def move_down(self, extend: bool = False) -> bool:
         """One visual row down; False when the caret is already on the last one."""
         self._start_move(extend)
-        row, index = self._visual_position()
-        starts = self._wrap_starts(row)
-        if index < len(starts) - 1:
-            self.col = starts[index + 1] + (self.col - starts[index])
-            return True
-        if row < len(self.lines) - 1:
-            self.row = row + 1
-            self.col = min(self.col, len(self.lines[self.row]))
-            return True
-        return False
+        vls = self._visual_lines()
+        current = self._find_visual_line_at(vls, self.row, self.col)
+        if current >= len(vls) - 1:
+            return False
+        self._move_to_visual_line(vls, current, current + 1)
+        return True
 
     def word_left(self, extend: bool = False):
         self._start_move(extend)
@@ -1175,11 +1225,11 @@ class Editor:
                 if self.row == 0:
                     return
                 self.row -= 1
-                self.col = len(self.lines[self.row])
+                self._set_col(len(self.lines[self.row]))
                 continue
             while i > 0 and line[i - 1] not in " \t":
                 i -= 1
-            self.col = i
+            self._set_col(i)
             return
 
     def word_right(self, extend: bool = False):
@@ -1193,34 +1243,35 @@ class Editor:
                 if self.row >= len(self.lines) - 1:
                     return
                 self.row += 1
-                self.col = 0
+                self._set_col(0)
                 continue
             while i < len(line) and line[i] not in " \t":
                 i += 1
-            self.col = i
+            self._set_col(i)
             return
 
     def line_start(self, extend: bool = False):
         self._start_move(extend)
-        self.col = 0
+        self._set_col(0)
 
     def line_end(self, extend: bool = False):
         self._start_move(extend)
-        self.col = len(self.lines[self.row])
+        self._set_col(len(self.lines[self.row]))
 
     def smart_home(self, extend: bool = False):
         self._start_move(extend)
         target = len(self.lines[self.row]) - len(self.lines[self.row].lstrip())
-        self.col = 0 if self.col == target else target
+        self._set_col(0 if self.col == target else target)
 
     def doc_start(self, extend: bool = False):
         self._start_move(extend)
-        self.row, self.col = 0, 0
+        self.row = 0
+        self._set_col(0)
 
     def doc_end(self, extend: bool = False):
         self._start_move(extend)
         self.row = len(self.lines) - 1
-        self.col = len(self.lines[self.row])
+        self._set_col(len(self.lines[self.row]))
 
     def para_up(self):
         self._start_move(False)
@@ -1228,7 +1279,7 @@ class Editor:
         while i > 0 and self.lines[i].strip():
             i -= 1
         self.row = i
-        self.col = 0
+        self._set_col(0)
 
     def para_down(self):
         self._start_move(False)
@@ -1238,7 +1289,7 @@ class Editor:
         while i < len(self.lines) - 1 and self.lines[i + 1].strip():
             i += 1
         self.row = i
-        self.col = 0
+        self._set_col(0)
 
     def home(self):
         self.smart_home()
@@ -1251,6 +1302,7 @@ class Editor:
         self.row = 0
         self.col = 0
         self.sel_anchor = None
+        self._preferred_visual_col = None
 
 
 # Transcript rendering -------------------------------------------------------
@@ -3436,7 +3488,7 @@ class InteractiveApp:
         line = self.editor.lines[self.editor.row]
         word_start = line[: self.editor.col].rfind(" ") + 1
         self.editor.lines[self.editor.row] = line[:word_start] + value + line[self.editor.col :]
-        self.editor.col = word_start + len(value)
+        self.editor._set_col(word_start + len(value))
         self._slash_menu = None
         self._slash_lock = True
 

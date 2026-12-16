@@ -9,7 +9,7 @@ import unittest
 import re
 from types import SimpleNamespace
 
-from tau.tui.app import InteractiveApp
+from tau.tui.app import Editor, InteractiveApp
 from tau.tui.markdown import _split_wrappable_spans
 from tau.tui.theme import load_theme, visible_width as _visible_width
 
@@ -57,6 +57,24 @@ def content(rendered):
     # The box is a top border, the content rows, then the bottom border.
     return rendered[1:-1]
 
+def render(editor, width=20, padding=0, rows=40):
+    """Render a real Editor through the box; returns (rendered, caret_row, caret_col)."""
+    app = SimpleNamespace(
+        theme=load_theme("dark"),
+        editor=editor,
+        session=SimpleNamespace(settings_manager=SimpleNamespace(
+            get_editor_padding_x=lambda: padding,
+            show_hardware_cursor=lambda: False,
+        )),
+        terminal=SimpleNamespace(rows=rows),
+        _running_flag=False,
+        _compacting=False,
+        _editor_scroll=0,
+        _thinking_border_token=lambda: "text",
+    )
+    app._editor_padding_x = lambda width: InteractiveApp._editor_padding_x(app, width)
+    rendered, caret_row, caret_col = InteractiveApp._render_editor(app, width)
+    return rendered, caret_row, caret_col
 
 class SpanTest(unittest.TestCase):
     def test_spans_reconstruct_the_line(self):
@@ -173,6 +191,122 @@ class ScrollTest(unittest.TestCase):
         self.assertEqual(len(content(rendered)), 3)
         self.assertNotIn("more", strip_ansi(rendered[0]))
         self.assertNotIn("more", strip_ansi(rendered[-1]))
+
+
+class StickyColumnTest(unittest.TestCase):
+    """Up/down over wrapped rows follow the reference's sticky-column rules: the visual
+    column carries across rows, clamps to the target row's end when it is shorter, and
+    the clamped-away column is restored by the next vertical move."""
+
+    def editor_with(self, lines, row, col, wrap_width=12):
+        ed = Editor()
+        ed.lines = lines
+        ed.row = row
+        ed.col = col
+        ed.wrap_width = wrap_width
+        return ed
+
+    def test_up_from_deep_in_a_wrapped_row_lands_on_the_previous_row(self):
+        # "ab " / "cdefghijklmn" / "op" at width 12; the caret sits deep in the middle
+        # row, where offset-preserving movement used to slide it along the same row.
+        ed = self.editor_with(["ab cdefghijklmnop"], 0, 14)
+        self.assertEqual(render(ed, width=13)[1:3], (1, 11))
+        ed.move_up()
+        self.assertEqual(render(ed, width=13)[1:3], (0, 2), "clamped to the 'ab ' row")
+
+    def test_the_clamped_column_comes_back_on_the_next_vertical_move(self):
+        ed = self.editor_with(["ab cdefghijklmnop"], 0, 14)
+        ed.move_up()
+        self.assertEqual((ed.row, ed.col), (0, 2))
+        ed.move_down()
+        self.assertEqual((ed.row, ed.col), (0, 14), "sticky column restored the offset")
+
+    def test_down_into_a_short_row_stays_within_the_line(self):
+        ed = self.editor_with(["ab cdefghijklmnop qr"], 0, 10)
+        ed.move_down()
+        self.assertEqual((ed.row, ed.col), (0, 20), "clamped to the line end, not past it")
+        self.assertEqual(render(ed, width=13)[1:3], (2, 5), "caret sits on the last wrapped row")
+
+    def test_a_horizontal_move_forgets_the_sticky_column(self):
+        ed = self.editor_with(["ab cdefghijklmnop"], 0, 14)
+        ed.move_up()  # clamps to col 2, remembers 14
+        ed.move_right()
+        self.assertIsNone(ed._preferred_visual_col)
+        ed.move_down()
+        self.assertEqual((ed.row, ed.col), (0, 15), "no sticky column left to restore")
+
+    def test_typing_forgets_the_sticky_column(self):
+        ed = self.editor_with(["ab cdefghijklmnop"], 0, 14)
+        ed.move_up()
+        self.assertEqual(ed._preferred_visual_col, 11)
+        ed.insert("x")
+        self.assertIsNone(ed._preferred_visual_col)
+
+    def test_right_at_the_document_end_remembers_the_visual_column(self):
+        ed = self.editor_with(["ab cdefghijklmnop qr"], 0, 20)
+        ed.move_right()  # can't move; remembers visual col 5 within the 'op qr' row
+        ed.move_up()
+        self.assertEqual((ed.row, ed.col), (0, 8), "'cdefghijklmn' row plus visual col 5")
+
+    def test_shifted_vertical_moves_select_over_wrapped_rows(self):
+        ed = self.editor_with(["ab cdefghijklmnop"], 0, 14)
+        ed.move_up(True)
+        self.assertTrue(ed.has_selection())
+        self.assertEqual(ed.selected_text(), " cdefghijklm")
+
+    def test_without_a_rendered_width_movement_stays_on_logical_lines(self):
+        ed = self.editor_with(["ab cdefghijklmnop", "xy"], 0, 14, wrap_width=0)
+        ed.move_down()
+        self.assertEqual((ed.row, ed.col), (1, 2), "col clamps to the short logical line")
+        ed.move_up()
+        self.assertEqual((ed.row, ed.col), (0, 14), "sticky column still applies to logical rows")
+
+    def test_empty_lines_are_their_own_visual_rows(self):
+        ed = self.editor_with(["ab cdefghijklmnop", ""], 1, 0)
+        ed.move_up()
+        self.assertEqual((ed.row, ed.col), (0, 15), "lands on the 'op' row start")
+
+
+class VerticalMoveColumnTest(unittest.TestCase):
+    """The reference's sticky-column decision table, row by row. P = a preferred column
+    is set, S = the caret sits mid-source-row, T = the target row is shorter than the
+    current visual column, U = the target row is shorter than the preferred column."""
+
+    def setUp(self):
+        self.ed = Editor()
+
+    def move(self, current, source_max, target_max, preferred=None):
+        self.ed._preferred_visual_col = preferred
+        result = self.ed._vertical_move_column(current, source_max, target_max)
+        return result, self.ed._preferred_visual_col
+
+    def test_start_of_navigation_with_the_target_fitting_carries_the_column(self):
+        # P=0, T=0
+        self.assertEqual(self.move(3, 5, 10), (3, None))
+
+    def test_start_of_navigation_into_a_shorter_target_clamps_and_remembers(self):
+        # P=0, T=1
+        self.assertEqual(self.move(8, 10, 5), (5, 8))
+
+    def test_a_clamped_move_that_fits_the_preferred_column_restores_it(self):
+        # P=1, S=0, T=0, U=0
+        self.assertEqual(self.move(2, 2, 10, preferred=8), (8, None))
+
+    def test_a_clamped_move_onto_an_even_shorter_target_keeps_the_preferred(self):
+        # P=1, S=0, T=1 (and U=1)
+        self.assertEqual(self.move(12, 12, 4, preferred=8), (4, 8))
+
+    def test_a_clamped_move_onto_a_target_shorter_than_the_preferred_keeps_it(self):
+        # P=1, S=0, T=0, U=1
+        self.assertEqual(self.move(3, 3, 6, preferred=8), (6, 8))
+
+    def test_a_mid_row_move_forgets_a_stale_preferred_column(self):
+        # P=1, S=1, T=0
+        self.assertEqual(self.move(4, 10, 10, preferred=8), (4, None))
+
+    def test_a_mid_row_move_into_a_shorter_target_clamps_and_re_remembers(self):
+        # P=1, S=1, T=1: the remembered column updates to the current one
+        self.assertEqual(self.move(9, 10, 5, preferred=8), (5, 9))
 
 
 if __name__ == "__main__":
