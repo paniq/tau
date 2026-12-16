@@ -120,9 +120,13 @@ src/tau/
                  usage accounting, schema validation with coercion
   agent_core/    the agent loop and tool dispatch
   coding_agent/  sessions, tools, model runtime, settings, system prompt, CLI
+  extensions/    the Python extension runtime (see docs/extensions.md)
   tui/           terminal UI: render loop, editor, key parsing, themes, color math
   mcp/           MCP client: JSON-RPC, stdio and streamable-HTTP transports, config
+docs/            documentation (extensions.md: writing Python extensions)
 extensions/      hashline-edit-pro, ported from the TypeScript original
 tests/           unittest suite (see above)
 tools/           development helpers: PTY capture and the port-vs-node screen diff
+reference/       the superseded TypeScript original, kept for lookup only (gitignored;
+                 never a spec for this build)
 ```

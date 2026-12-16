@@ -95,6 +95,12 @@ New features are planned in `PLAN.md`, one plan per feature.
   backspace), ctrl+d exits when idle and empty, slash-menu Enter completes and runs in one
   keystroke (Tab completes only), mouse selection uses a lighter blue than theme
   selectedBg, borders draw at full width where the reference uses 119/120.
+- **Docs source of truth:** the system prompt's docs section points only at docs bundled
+  with this repo (README.md, `docs/`, resolved from the install location via
+  `TAU_PACKAGE_DIR` or walking up to the package root). It never points at the node
+  release, which is flagged as superseded in the prompt. `reference/README.md` and the
+  README layout carry the same caveat; extension authorship is documented in
+  `docs/extensions.md`.
 
 ## 5. Constraints & gotchas
 

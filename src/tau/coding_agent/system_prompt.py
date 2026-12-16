@@ -74,6 +74,44 @@ def _build_rules(selected_tools: list, tool_guidelines: dict, prompt_guidelines:
     return "\n".join(f"- {rule}" for rule in rules)
 
 
+_SUPERSEDED_NODE_NOTE = (
+    "- A superseded Node-based build of tau may be installed on this machine (for example under "
+    "~/.tau/agent/install/ or ~/.local/share/tau-node/). Its documentation, TypeScript extension "
+    "examples, and source describe a different API. Never treat them as the source of truth; the "
+    "Python implementation in this repository is."
+)
+
+
+def _build_docs_section() -> str:
+    readme = get_readme_path()
+    lines: list = []
+    if readme and os.path.isfile(readme):
+        lines.append(
+            "Tau documentation (read only when the user asks about the harness itself, its "
+            "extensions, skills, sessions, or TUI):"
+        )
+        lines.append(f"- Main documentation: {readme}")
+        docs = get_docs_path()
+        if docs and os.path.isdir(docs):
+            lines.append(f"- Additional docs: {docs}")
+        examples = get_examples_path()
+        if examples and os.path.isdir(examples):
+            lines.append(f"- Examples: {examples}")
+        lines.append(
+            "- Resolve docs/... and examples/... paths under Additional docs and Examples "
+            "above, not the current working directory"
+        )
+        lines.append(
+            "- When asked about extensions, read docs/extensions.md if present and follow the "
+            "Python extension runtime in src/tau/extensions/; the shipped example is "
+            "extensions/hashline-edit-pro"
+        )
+    else:
+        lines.append("Tau documentation: this installation ships no bundled documentation.")
+    lines.append(_SUPERSEDED_NODE_NOTE)
+    return "\n".join(lines)
+
+
 def build_system_prompt_sections(input: dict) -> dict:
     options = normalize_build_system_prompt_options(input)
     custom_prompt = options["customPrompt"]
@@ -105,15 +143,7 @@ def build_system_prompt_sections(input: dict) -> dict:
         tools = "\n".join(f"- {name}: {tool_snippets[name]}" for name in visible_tools) if visible_tools else "(none)"
         prompt_sections["tools"] = f"{tools}\n\nAdditional tools may be available."
         prompt_sections["rules"] = _build_rules(declared_tools, tool_guidelines, prompt_guidelines)
-        prompt_sections["docs"] = (
-            "Tau documentation (read only when the user asks about the harness itself, its SDK, extensions, themes, skills, or TUI):\n"
-            f"- Main documentation: {get_readme_path()}\n"
-            f"- Additional docs: {get_docs_path()}\n"
-            f"- Examples: {get_examples_path()} (extensions, custom tools, SDK)\n"
-            "- When reading tau docs or examples, resolve docs/... under Additional docs and examples/... under Examples, not the current working directory\n"
-            "- When asked about: extensions (docs/extensions.md, examples/extensions/), themes (docs/themes.md), skills (docs/skills.md), prompt templates (docs/prompt-templates.md), TUI components (docs/tui.md), keybindings (docs/keybindings.md), SDK integrations (docs/sdk.md), custom providers (docs/custom-provider.md), adding models (docs/models.md), packages (docs/packages.md), environment variables (docs/environment-variables.md), MCP servers (docs/mcp.md), codemode scripts and non-LLM models such as classifiers and image models (docs/codemode.md)\n"
-            "- Before implementing harness changes, read the relevant docs and examples in full, following related cross-references."
-        )
+        prompt_sections["docs"] = _build_docs_section()
 
     if append_system_prompt:
         prompt_sections["addendum"] = append_system_prompt

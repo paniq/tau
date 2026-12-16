@@ -79,37 +79,53 @@ def get_trust_path() -> str:
 def get_extensions_dir() -> str:
     return os.path.join(get_agent_dir(), "extensions")
 
-def get_package_dir() -> str:
-    """Port of getPackageDir: package root with README/docs/examples.
+def get_package_dir() -> str | None:
+    """Package root containing README.md / docs, or None when unknown.
 
-    The Python port does not bundle documentation, so the fallback is the
-    installed Node release directory, which keeps doc paths resolvable.
+    Resolved from the installed package location so the repo can live anywhere.
+    A directory counts as the package root only when it holds both README.md
+    and pyproject.toml, so a wheel install inside site-packages yields None
+    instead of some unrelated ancestor directory.
     """
     env_dir = os.environ.get("TAU_PACKAGE_DIR")
     if env_dir:
         return expand_tilde_path(env_dir)
-    return "/home/lritter/.tau/agent/install/releases/1.9.0/node_modules/@duangle/tau-coding-agent"
+    candidate = os.path.dirname(os.path.abspath(__file__))
+    for _ in range(5):
+        if os.path.isfile(os.path.join(candidate, "README.md")) and os.path.isfile(
+            os.path.join(candidate, "pyproject.toml")
+        ):
+            return candidate
+        parent = os.path.dirname(candidate)
+        if parent == candidate:
+            break
+        candidate = parent
+    return None
 
 
-def get_readme_path() -> str:
-    return os.path.realpath(os.path.join(get_package_dir(), "README.md"))
+def get_readme_path() -> str | None:
+    pkg = get_package_dir()
+    return os.path.join(pkg, "README.md") if pkg else None
 
 
-def get_docs_path() -> str:
-    return os.path.realpath(os.path.join(get_package_dir(), "docs"))
+def get_docs_path() -> str | None:
+    pkg = get_package_dir()
+    return os.path.join(pkg, "docs") if pkg else None
 
 
-def get_examples_path() -> str:
-    return os.path.realpath(os.path.join(get_package_dir(), "examples"))
+def get_examples_path() -> str | None:
+    pkg = get_package_dir()
+    return os.path.join(pkg, "examples") if pkg else None
 
 
-def get_changelog_path() -> str:
-    return os.path.realpath(os.path.join(get_package_dir(), "CHANGELOG.md"))
+def get_changelog_path() -> str | None:
+    pkg = get_package_dir()
+    return os.path.join(pkg, "CHANGELOG.md") if pkg else None
 
 
-def get_themes_dir() -> str:
-    return os.path.join(get_package_dir(), "theme")
-
+def get_themes_dir() -> str | None:
+    pkg = get_package_dir()
+    return os.path.join(pkg, "theme") if pkg else None
 
 def expand_tilde_path(path: str) -> str:
     from .paths import normalize_path
