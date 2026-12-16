@@ -170,7 +170,7 @@ def reg_grep(api, flags=None):
                 for j in range(max(0, idx - context_lines), min(len(lines), idx + context_lines + 1)):
                     shown.add(j)
             out_rows.append(f"=== {display} ===")
-            matched_hashes = []
+            shown_hashes = []
             for idx in sorted(shown):
                 if idx >= len(hashes):
                     continue
@@ -178,11 +178,12 @@ def reg_grep(api, flags=None):
                 sep = ":" if is_match else "-"
                 content = _clip_line(lines[idx])
                 out_rows.append(f"{idx + 1}{sep}│{hashes[idx]}│{content}")
-                if is_match:
-                    matched_hashes.append(hashes[idx])
-            if matched_hashes:
+                shown_hashes.append(hashes[idx])
+            # Context rows are served too, not just matches: every row grep prints is
+            # editable, so an agent may legitimately target a context anchor.
+            if shown_hashes:
                 try:
-                    serve_rows(abs_path, hashes, lines, matched_hashes)
+                    serve_rows(abs_path, hashes, lines, shown_hashes)
                 except Exception:
                     pass
             kept_matches += len(line_numbers)

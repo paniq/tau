@@ -373,6 +373,22 @@ class GrepToolTest(ExtensionTestCase):
         text = self.text_of(self.grep("t1", {"pattern": "zzz", "path": "."}, ctx=self.ctx()))
         self.assertNotIn("alpha", text)
 
+    def test_context_rows_are_served_for_editing(self):
+        self.write_file("a.txt", "alpha\nbeta target\ngamma\n")
+        text = self.text_of(self.grep("t1", {"pattern": "target", "path": ".", "context": 1}, ctx=self.ctx()))
+        # The context row for line 1 prints its anchor; it must be editable, not just shown.
+        ctx_row = [line for line in text.split("\n") if line.startswith("1-│")][0]
+        anchor = ctx_row.split("│")[1]
+        replace = self.tool("replace")["execute"]
+        result = self.text_of(
+            replace(
+                "t2",
+                {"path": "a.txt", "remove_from": anchor, "remove_to": anchor, "text": "ALPHA"},
+                ctx=self.ctx(),
+            )
+        )
+        self.assertTrue(result.startswith("Successfully replaced in "))
+        self.assertEqual(self.read_file("a.txt"), "ALPHA\nbeta target\ngamma\n")
 
 class UndoToolTest(ExtensionTestCase):
     def setUp(self):
