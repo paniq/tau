@@ -13,6 +13,9 @@ python3 -m venv .venv
 .venv/bin/pip install -e .        # installs the `tau` console script
 .venv/bin/tau --help
 ```
+Optionally make it the system `tau`: the launcher at `~/.tau/agent/bin/tau` finds the
+Python port via `$TAU_PORT_TAU` or a `~/.tau/agent/port-tau` file containing the venv's
+tau path, and falls back to the preserved Node build.
 
 ## Running
 
