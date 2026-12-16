@@ -1266,6 +1266,9 @@ class TranscriptRenderer:
         # and hands over the same objects so a preview landing repaints the block.
         self.previews: dict = {}
         self.running_calls: set = set()
+        # Monotonic start times of running tool calls, keyed by call id; the app owns the
+        # dict and hands the same object over so the shell row can show a live counter.
+        self.call_started_at: dict = {}
         # Per-run clicks: whether that one thinking run is shown, keyed (message, run).
         self._thinking_overrides: dict = {}
         self._meta: List[Optional[dict]] = []
@@ -1531,6 +1534,13 @@ class TranscriptRenderer:
         elif self._partial_result_lines(name, args):
             # Tools that render a placeholder while running ("Editing...", "Reading...").
             content_lines.extend(self._partial_result_lines(name, args))
+        started_at = self.call_started_at.get(call_id)
+        if result is None and name == "bash" and started_at is not None:
+            # The reference's shell timer: a live counter under the running command,
+            # rounded to whole seconds, until the result lands and "Took 4.2s" takes over.
+            elapsed_ms = round(time.monotonic() - started_at) * 1000
+            content_lines.append("")
+            content_lines.append(t.fg("muted", f"Elapsed {format_tool_duration(elapsed_ms)}"))
 
         lines = [""]
         lines.append(self._bg_line("", width, bg_token))
@@ -2169,10 +2179,12 @@ class InteractiveApp:
         # Live edit previews and in-flight tool calls, shared with the transcript renderer.
         self.previews: dict = {}
         self._running_calls: set = set()
+        self._tool_started_at: dict = {}
         self._preview_lock = threading.Lock()
         self._preview_gen = 0  # invalidation counter; node's previewGeneration
         self.renderer.previews = self.previews
         self.renderer.running_calls = self._running_calls
+        self.renderer.call_started_at = self._tool_started_at
         self.transcript: List[str] = []  # rendered transcript lines (ANSI)
         # Absolute transcript line where the viewport starts; None = pinned to the bottom.
         self._view_start: Optional[int] = None
@@ -2273,6 +2285,7 @@ class InteractiveApp:
             if call_id:
                 with self._preview_lock:
                     self._running_calls.add(call_id)
+                self._tool_started_at[call_id] = time.monotonic()
                 self._cancel_preview(call_id)
             # Render the block now: while the tool runs it shows the extension's partial
             # state ("Editing..."), and a fast tool would otherwise skip that frame.
@@ -2285,6 +2298,7 @@ class InteractiveApp:
             if call_id:
                 with self._preview_lock:
                     self._running_calls.discard(call_id)
+                self._tool_started_at.pop(call_id, None)
                 self._cancel_preview(call_id)
                 with self._preview_lock:
                     self.previews.pop(call_id, None)
@@ -2668,6 +2682,10 @@ class InteractiveApp:
         self._view_start = None if start >= total - height else start
 
     def _render(self):
+        # The live shell timer counts up in whole seconds; repaint once a second while
+        # any tool call is running, the way the reference's timer interval does.
+        if self.renderer.running_calls and time.monotonic() - self._last_transcript_refresh >= 1.0:
+            self._transcript_stale = True
         if self._transcript_stale:
             self._refresh_transcript()
         self.terminal._update_size()
