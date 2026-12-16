@@ -113,23 +113,20 @@ def _normalize_edit_args(name: str, args):
 
 
 def _resolve_call_target(normalized, cwd: str):
-    """Resolve the batch target file for a call; returns (target, source_target) or None."""
+    """Resolve the batch target file for a call; returns (target, source_target).
+
+    ``target`` is None when the call's anchors name no file (never served, or freed since),
+    which leaves the call to run on its own and report its own error.
+    """
     kind = normalized["kind"]
     if kind in ("replace", "replace_match"):
         frm = normalized.get("remove_from") or normalized.get("replace_from")
         to = normalized.get("remove_to") or normalized.get("replace_to")
-        target = try_resolve_edit_target(frm, to) or try_resolve_edit_target(frm)
-        if target is not None:
-            return target, None
-        return None
+        return (try_resolve_edit_target(frm, to) or try_resolve_edit_target(frm)), None
     if kind == "insert":
-        target = try_resolve_edit_target(normalized["anchor"])
-        return (target, None) if target is not None else None
+        return try_resolve_edit_target(normalized["anchor"]), None
     # copy / move
-    source_target = try_resolve_edit_target(normalized["source_from"])
-    if source_target is None:
-        return None
-    return source_target, None
+    return try_resolve_edit_target(normalized["source_from"]), None
 
 
 def plan_assistant_message(message, cwd: str) -> None:
