@@ -20,7 +20,7 @@ tau = "tau.coding_agent.cli_entry:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-"tau.coding_agent" = ["theme/*.json", "assets/*"]
+"tau.tui" = ["themes/*.json"]
 
 [tool.ruff]
 line-length = 120

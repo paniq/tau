@@ -84,12 +84,11 @@ def _resolve_value(value, vars_map: Dict[str, str]):
     return value
 
 
+_THEME_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "themes")
+
+
 def load_theme(name: str = "dark") -> Theme:
-    theme_dir = os.path.join(
-        os.environ.get("TAU_PACKAGE_DIR", "/home/lritter/.tau/agent/install/releases/1.9.0/node_modules/@duangle/tau-coding-agent"),
-        "dist", "modes", "interactive", "theme",
-    )
-    path = os.path.join(theme_dir, f"{name}.json")
+    path = os.path.join(_THEME_DIR, f"{name}.json")
     data = {}
     try:
         with open(path, "r", encoding="utf-8") as f:
