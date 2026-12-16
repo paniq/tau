@@ -13,7 +13,7 @@ from typing import Optional
 from .fs_write import resolve_in_cwd
 from .utils import abort_if, make_prepare_arguments
 from .hashline.parse import parse_hash_ref
-from .hashline.resolve import strip_anchor_row
+from .hashline.resolve import strip_anchor_row, AnchorMismatchError, RangeStaleError
 from . import anchor_registry
 from .config import read_config
 from .prompts import load_guidelines  # noqa: F401  (re-exported for tool modules)
@@ -142,6 +142,13 @@ class _MutationQueue:
 _mutation_queue = _MutationQueue()
 
 
+def _adopt_error_anchors(resolved: str, error) -> None:
+    """Register the anchors an edit error printed, so the caller can retry with them."""
+    feedback = getattr(error, "feedback_map", None) or getattr(error, "range_served_map", None)
+    if feedback:
+        anchor_registry.adopt_anchors(resolved, list(feedback.items()))
+
+
 def queued_edit(path: str, cwd: str, signal, work):
     abort_if(signal)
     result = resolve_in_cwd(path, cwd)
@@ -149,7 +156,13 @@ def queued_edit(path: str, cwd: str, signal, work):
 
     def inner():
         abort_if(signal)
-        return work(absolute, resolved)
+        try:
+            return work(absolute, resolved)
+        except (AnchorMismatchError, RangeStaleError) as error:
+            # The error text prints the range with fresh anchors and tells the caller to retry
+            # with them; register those anchors so that retry works instead of looping.
+            _adopt_error_anchors(resolved, error)
+            raise
 
     return _mutation_queue.run(resolved, inner)
 

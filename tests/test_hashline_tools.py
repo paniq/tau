@@ -390,6 +390,65 @@ class GrepToolTest(ExtensionTestCase):
         self.assertTrue(result.startswith("Successfully replaced in "))
         self.assertEqual(self.read_file("a.txt"), "ALPHA\nbeta target\ngamma\n")
 
+class RangeStaleRecoveryTest(ExtensionTestCase):
+    """An E_RANGE_STALE error prints the range with fresh anchors and says to retry with them."""
+
+    def setUp(self):
+        super().setUp()
+        self.read = self.tool("read")["execute"]
+        self.replace = self.tool("replace")["execute"]
+        self.insert = self.tool("insert")["execute"]
+        self.registry = self.ext.anchor_registry
+        self.write_file(
+            "a.txt", "\n".join(f"  import {{ A{i} }} from './m{i}.js';" for i in range(20)) + "\n"
+        )
+
+    def anchor_for(self, text, offset, limit):
+        served = self.text_of(self.read("t", {"path": "a.txt", "offset": offset, "limit": limit}, ctx=self.ctx()))
+        for line in served.split("\n"):
+            if "│" in line and line.split("│", 1)[1] == text:
+                return line.split("│", 1)[0]
+        self.fail(f"line {text!r} was not served")
+
+    def forget_this_session(self):
+        """Drop the live registry the way /clear-anchors (or a reload) does; the file is untouched."""
+        self.registry.clear_registry()
+
+    def test_the_printed_fresh_anchor_is_live_for_the_retry(self):
+        anchor = self.anchor_for("  import { A15 } from './m15.js';", 14, 6)
+        self.forget_this_session()
+        # A read of another region re-claims the file's anchors but serves only that region.
+        self.text_of(self.read("t", {"path": "a.txt", "offset": 1, "limit": 4}, ctx=self.ctx()))
+
+        with self.assertRaises(Exception) as caught:
+            self.replace("t", {"path": "a.txt", "remove_from": anchor, "remove_to": anchor, "text": "X"}, ctx=self.ctx())
+        message = str(caught.exception)
+        self.assertIn("E_RANGE_STALE", message)
+        self.assertIn(f"{anchor}│  import {{ A15 }}", message)
+        self.assertEqual(self.read_file("a.txt").split("\n")[15], "  import { A15 } from './m15.js';")
+
+        # The hint says retry without a read; the anchor it printed must accept that.
+        result = self.text_of(
+            self.replace("t", {"path": "a.txt", "remove_from": anchor, "remove_to": anchor, "text": "X"}, ctx=self.ctx())
+        )
+        self.assertTrue(result.startswith("Successfully replaced in "), result)
+        self.assertEqual(self.read_file("a.txt").split("\n")[15], "X")
+
+    def test_insert_can_retry_with_a_printed_anchor_too(self):
+        anchor = self.anchor_for("  import { A3 } from './m3.js';", 1, 6)
+        self.forget_this_session()
+        self.text_of(self.read("t", {"path": "a.txt", "offset": 14, "limit": 4}, ctx=self.ctx()))
+        with self.assertRaises(Exception) as caught:
+            self.insert("t", {"path": "a.txt", "anchor": anchor, "text": "NEW", "direction": "after"}, ctx=self.ctx())
+        self.assertIn("E_RANGE_STALE", str(caught.exception))
+        self.text_of(
+            self.insert("t", {"path": "a.txt", "anchor": anchor, "text": "NEW", "direction": "after"}, ctx=self.ctx())
+        )
+        got = self.read_file("a.txt").split("\n")
+        got = self.read_file("a.txt").split("\n")
+        self.assertEqual(got[3], "  import { A3 } from './m3.js';")
+        self.assertEqual(got[4], "NEW")
+        self.assertEqual(got[5], "  import { A4 } from './m4.js';")
 class UndoToolTest(ExtensionTestCase):
     def setUp(self):
         super().setUp()
