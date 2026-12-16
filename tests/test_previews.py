@@ -60,14 +60,29 @@ class PreviewFunctionTest(ExtensionTestCase):
         )
         self.assertEqual(result.get("diff", ""), "")
 
-    def test_preview_does_not_move_the_anchors(self):
-        self.write_file("a.txt", "alpha\nbeta\n")
+    def test_a_preview_claims_no_anchors(self):
+        """A preview streams while arguments arrive; it must leave the registry untouched.
+
+        Re-reading the file would hide a leaked claim, so check the registry itself.
+        """
+        self.write_file("a.txt", "\n".join(f"line {i}" for i in range(12)) + "\n")
         before = self.anchors()
+        registry = self.ext.anchor_registry
+        resolved = self.ext.fs_write.resolve_in_cwd("a.txt", self.cwd)["resolved"]
+        state = registry._current()
+        owned_before = {a for a, e in state.owned.items() if e["path"] == resolved}
+        served_before = dict(registry.served_for_path(resolved) or {})
+        checksum_before = state.allocated_checksum.get(resolved)
+
         self.preview.replace_preview(
-            {"path": "a.txt", "remove_from": before[1], "remove_to": before[1], "text": "BETA"},
+            {"path": "a.txt", "remove_from": before[1], "remove_to": before[1], "text": "BETA\nBETA2"},
             self.cwd,
         )
+
         self.assertEqual(self.anchors(), before)
+        self.assertEqual({a for a, e in state.owned.items() if e["path"] == resolved}, owned_before)
+        self.assertEqual(registry.served_for_path(resolved), served_before)
+        self.assertEqual(state.allocated_checksum.get(resolved), checksum_before)
 
     def test_insert_preview(self):
         self.write_file("a.txt", "one\nthree\n")

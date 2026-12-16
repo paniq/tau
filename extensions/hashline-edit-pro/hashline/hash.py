@@ -59,13 +59,14 @@ def _line_hashes_pure(content: str):
     return hashes
 
 
-def line_hashes(content: str, path: Optional[str] = None, previous=None, store=None, persist: Optional[bool] = None):
+def line_hashes(content: str, path: Optional[str] = None, previous=None, store=None, persist: Optional[bool] = None, dry_run: bool = False):
     """Assign anchors to each line of ``content``.
 
     With a ``path``, anchors are allocated through the persistent anchor registry so they
     stay stable across edits; without one, a fresh pure assignment is used. ``persist``
     writes the allocation to the hash store; only an explicit ``False`` suppresses it,
-    matching the reference's ``options.persist !== false``.
+    matching the reference's ``options.persist !== false``. ``dry_run`` allocates against a
+    copy of the registry, for callers that only need anchors to display (call previews).
     """
     if not path:
         return _line_hashes_pure(content)
@@ -76,7 +77,7 @@ def line_hashes(content: str, path: Optional[str] = None, previous=None, store=N
         store if store is not None else _hash_store.load_hash_store(),
         path,
         content,
-        options={"persist": persist is not False, "previous": previous},
+        options={"persist": persist is not False, "previous": previous, "dry_run": dry_run},
     )
 
 

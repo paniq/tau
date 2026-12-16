@@ -107,6 +107,7 @@ def _evict_path(state: _Registry, path: str) -> List[str]:
             anchors.append(anchor)
             del state.owned[anchor]
     state.served.pop(path, None)
+    state.allocated_checksum.pop(path, None)
     state.last_used_at.pop(path, None)
     return anchors
 
@@ -173,8 +174,8 @@ def _compute_parts(prev_checksums, new_checksums):
     return parts
 
 
-def align_ownership(path: str, prev_anchors, prev_checksums, new_checksums) -> dict:
-    state = _current()
+def align_ownership(path: str, prev_anchors, prev_checksums, new_checksums, state=None) -> dict:
+    state = state or _current()
     with state.lock:
         anchors = [None] * len(new_checksums)
         freed = []
@@ -221,15 +222,25 @@ def align_ownership(path: str, prev_anchors, prev_checksums, new_checksums) -> d
         return {"anchors": anchors, "freed": freed, "minted": minted}
 
 
-def _snapshot_matches_allocation(path: str, checksum: str) -> bool:
-    state = _current()
+def _snapshot_matches_allocation(path: str, checksum: str, state=None) -> bool:
+    state = state or _current()
     allocated = state.allocated_checksum.get(path)
     return allocated is None or allocated == checksum
 
 
+def _shadow_state(state: _Registry) -> _Registry:
+    """A registry copy for a dry run: same claims to allocate against, no writes back."""
+    shadow = _Registry()
+    shadow.owned = dict(state.owned)
+    shadow.allocated_checksum = dict(state.allocated_checksum)
+    shadow.last_used_at = dict(state.last_used_at)
+    shadow.probe = state.probe
+    return shadow
+
+
 def allocate_file_anchors(store, path: str, content: str, options=None) -> List[str]:
     options = options or {}
-    state = _current()
+    state = _shadow_state(_current()) if options.get("dry_run") else _current()
     with state.lock:
         state.touch_path(path)
         lines = split_lines(content)
@@ -244,14 +255,14 @@ def allocate_file_anchors(store, path: str, content: str, options=None) -> List[
             prev_checksums = [line_checksum(line) for line in split_lines(previous["content"])]
         else:
             previous_state = get_allocated_state(store, path, True)
-            if previous_state and _snapshot_matches_allocation(path, previous_state["contentChecksum"]):
+            if previous_state and _snapshot_matches_allocation(path, previous_state["contentChecksum"], state):
                 prev_anchors = previous_state["anchors"]
                 prev_checksums = previous_state["checksums"]
                 if prev_checksums is None and previous_state["contentChecksum"] == content_checksum(content):
                     prev_checksums = checksums
 
         if prev_anchors:
-            aligned = align_ownership(path, prev_anchors, prev_checksums, checksums)
+            aligned = align_ownership(path, prev_anchors, prev_checksums, checksums, state)
             anchors = aligned["anchors"]
         else:
             anchors = _fresh_allocation(state, path, lines, checksums)
@@ -285,6 +296,7 @@ def free_anchors_for_paths(paths) -> None:
                 del state.owned[anchor]
         for path in targets:
             state.served.pop(path, None)
+            state.allocated_checksum.pop(path, None)
             state.last_used_at.pop(path, None)
 
 

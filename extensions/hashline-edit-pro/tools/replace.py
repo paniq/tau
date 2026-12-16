@@ -79,6 +79,7 @@ def _build_h_edit(params):
 
 def exec_pipeline(target_path, params, cwd, options=None):
     options = options or {}
+    dry = options.get("noPersist") is True
     edit, edit_warnings = _build_h_edit(params)
     store = options.get("store") or hash_store.load_hash_store()
     resolved = resolve_in_cwd(to_cwd(target_path, cwd), cwd)["resolved"]
@@ -93,6 +94,9 @@ def exec_pipeline(target_path, params, cwd, options=None):
             "maxLines": MAX_HASH_LINES,
             "store": store,
             "noPersist": options.get("noPersist"),
+            # A pipeline that will not write must not claim anchors either: call previews
+            # stream these while arguments arrive, and must leave the registry untouched.
+            "dryRun": dry,
         },
     )
     original_normalized = norm["normalized"]
@@ -130,6 +134,9 @@ def exec_pipeline(target_path, params, cwd, options=None):
             previous={"content": original_normalized, "hashes": original_hashes, **({"spans": spans} if spans else {})},
             store=store,
             persist=False,
+            # Display-only: commit_edit allocates for real once the file is written. Claiming
+            # anchors here would free the target's anchor even when the edit is later rejected.
+            dry_run=True,
         )
     )
     warnings = [*edit_warnings, *(anchor_result.get("warnings") or [])]

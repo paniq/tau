@@ -48,8 +48,7 @@ def read_norm_file(path: str, cwd: str, options=None):
 
     store = options.get("store") if options.get("store") is not None else hash_store.load_hash_store()
     persist = options.get("noPersist") is not True
-    file_hashes = line_hashes(normalized, resolved_path, None, store, persist)
-
+    file_hashes = line_hashes(normalized, resolved_path, None, store, persist, options.get("dryRun") is True)
     identity = file.get("identity")
     if not identity:
         st = os.stat(resolved_path)

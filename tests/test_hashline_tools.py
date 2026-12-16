@@ -119,6 +119,27 @@ class ReplaceToolTest(ExtensionTestCase):
         )
         self.assertEqual(self.read_file("a.txt"), "merged\nthree\n")
 
+    def test_a_rejected_edit_keeps_its_anchor(self):
+        """Strict input rejects the call after the pipeline ran; the target anchor must survive."""
+        self.write_file("a.txt", "one\ntwo\nthree\n")
+        anchors = self.anchors()
+        config = self.ext.config.config_path()
+        with open(config, "w", encoding="utf-8") as handle:
+            handle.write('{"strictInput": true}')
+        with self.assertRaises(Exception) as caught:
+            self.replace(
+                "t2",
+                {"path": "a.txt", "remove_from": anchors[1].upper(), "remove_to": anchors[1], "text": ""},
+                ctx=self.ctx(),
+            )
+        self.assertIn("Strict-input mode", str(caught.exception))
+        self.assertEqual(self.read_file("a.txt"), "one\ntwo\nthree\n")
+        # The same deletion, spelled correctly, works: nothing was freed by the rejection.
+        self.text_of(
+            self.replace("t3", {"path": "a.txt", "remove_from": anchors[1], "remove_to": anchors[1], "text": ""}, ctx=self.ctx())
+        )
+        self.assertEqual(self.read_file("a.txt"), "one\nthree\n")
+
     def test_empty_text_deletes_the_range(self):
         self.write_file("a.txt", "one\ntwo\nthree\n")
         anchors = self.anchors()
