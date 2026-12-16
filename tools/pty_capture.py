@@ -7,14 +7,12 @@ the captured output through the screen emulator and prints the resulting screen.
 
 Usage:
   python3 tools/pty_capture.py                       # capture `tau` startup screen
-  python3 tools/pty_capture.py --node               # capture `tau-node` (original)
   python3 tools/pty_capture.py --type "hello"       # type text before settling
   python3 tools/pty_capture.py --send "\\r"          # send raw bytes (e.g. Enter)
   python3 tools/pty_capture.py --rows 40 --cols 120 --settle 5 --total 9
   python3 tools/pty_capture.py --plain              # strip ANSI from the dump
   python3 tools/pty_capture.py --cwd /some/project  # run in a project dir
 
-Compare the Python port's screen against `--node` to check fidelity.
 """
 
 import argparse
@@ -30,8 +28,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from screen_emul import Screen, strip_ansi
 
-TAU_PY = "/home/lritter/.tau/agent/bin/tau"
-TAU_NODE = "/home/lritter/.tau/agent/bin/tau-node"
+TAU_PY = os.path.expanduser("~/.tau/agent/bin/tau")
 
 
 def capture(binary, argv, rows, cols, settle, total, type_text, send_bytes, use_real_agent_dir):
@@ -76,7 +73,6 @@ def capture(binary, argv, rows, cols, settle, total, type_text, send_bytes, use_
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--node", action="store_true", help="capture tau-node (the original) instead of the port")
     ap.add_argument("--argv", nargs=argparse.REMAINDER, default=[], help="extra tau arguments")
     ap.add_argument("--rows", type=int, default=40)
     ap.add_argument("--cols", type=int, default=120)
@@ -89,7 +85,7 @@ def main():
     ap.add_argument("--test-agent-dir", action="store_true", help="use /tmp/tau-test-agent instead")
     args = ap.parse_args()
 
-    binary = TAU_NODE if args.node else TAU_PY
+    binary = TAU_PY
     if args.test_agent_dir:
         os.environ["TAU_CODING_AGENT_DIR"] = "/tmp/tau-test-agent"
         args.real_agent_dir = False

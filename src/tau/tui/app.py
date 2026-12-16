@@ -2222,8 +2222,7 @@ def _node_binary() -> Optional[str]:
     found = shutil.which("node")
     if found:
         return found
-    fallback = os.path.expanduser("~/.local/share/tau-node/current/bin/node")
-    return fallback if os.path.exists(fallback) else None
+    return None
 
 
 def render_mermaid_art(source: str, cache: dict) -> Optional[dict]:

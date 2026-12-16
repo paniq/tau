@@ -18,10 +18,9 @@ MCP, Python extensions, and a fullscreen TUI.
 - **Installed as the system `tau`:** the launcher is tracked in the repo at
   `tools/launcher/tau` and installed with `tools/launcher/install.sh` (copies it to
   `~/.tau/agent/bin/tau`, writes the `~/.tau/agent/port-tau` pointer file with this
-  checkout's venv path). Resolution order: `$TAU_PORT_TAU`, else the pointer file, else
-  the Node fallback. `~/bin/tau` symlinks the launcher. The original Node build is
-  preserved as `~/.tau/agent/bin/tau-node` (rollback:
-  `cp ~/.tau/agent/bin/tau-node ~/.tau/agent/bin/tau`).
+  checkout's venv path). Resolution order: `$TAU_PORT_TAU`, else the pointer file.
+  `~/bin/tau` symlinks the launcher. The Node build and its managed install have been
+  removed from this machine; `reference/` is the only remaining copy of the original.
 
 ### Layout
 
@@ -64,8 +63,8 @@ New features are planned in `PLAN.md`, one plan per feature.
 - Non-interactive sanity: `tau --model local-llama-cpp/llama-cpp-ti -p "say OK"` and
   `--mode json`. These modes are faithful to the original; don't break them.
 - TUI: `tools/pty_capture.py` drives a real PTY and reconstructs the screen;
-  `tools/tui_compare.py --from-session` replays a session through both builds.
-  Compare against `tau-node` when a change should be visible there.
+  `tools/tui_compare.py` replays a session against a node build passed via `--node`
+  (no node build is installed; the tool errors out without one).
 - Test server: `local-llama-cpp` at `http://localhost:8080/v1` (model id `llama-cpp-ti`).
   The settings default `remote-llama-cpp` at `:8081` is down, so tests must pass
   `--model local-llama-cpp/llama-cpp-ti`.

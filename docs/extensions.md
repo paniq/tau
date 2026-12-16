@@ -1,9 +1,8 @@
 # Writing tau extensions (Python)
 
 This document describes the extension API of the Python tau build. It is the source of
-truth for extension authorship. A superseded Node-based build of tau may exist elsewhere
-on this machine (for example under `~/.tau/agent/install/`); its docs, TypeScript
-examples, and source describe a different API and must not be used as a spec.
+truth for extension authorship. The old TypeScript build's extension API is a
+different interface; its docs and examples must not be used as a spec.
 
 An extension is a Python module that defines an `activate(api)` function. tau imports it
 at startup and calls `activate(api)` with an `ExtensionAPI` handle (see

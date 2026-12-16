@@ -40,8 +40,8 @@ sys.path.insert(0, TOOLS_DIR)
 from pty_capture import capture  # noqa: E402
 from screen_emul import Screen, strip_ansi  # noqa: E402
 
-DEFAULT_NODE = "/home/lritter/.tau/agent/bin/tau-node"
-DEFAULT_PORT = "/home/lritter/.tau/agent/bin/tau"
+DEFAULT_NODE = os.path.expanduser("~/.tau/agent/bin/tau-node")
+DEFAULT_PORT = os.path.expanduser("~/.tau/agent/bin/tau")
 AGENT_DIR = os.path.expanduser("~/.tau/agent")
 COLS = 120
 
@@ -191,6 +191,11 @@ def main() -> int:
     parser.add_argument("--packages-node", help="extension path written into the node build's settings packages")
     parser.add_argument("--packages-port", help="extension path written into the port's settings packages")
     args = parser.parse_args()
+    if not os.path.isfile(args.node):
+        parser.error(
+            f"node binary not found: {args.node}. The Node build of tau has been removed; "
+            "pass --node <path> if you have a build elsewhere."
+        )
     # Shell arguments are literal, so decode the escapes the way pty_capture does.
     send = args.send.encode("utf-8").decode("unicode_escape") if args.send else ""
 

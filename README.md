@@ -15,8 +15,7 @@ python3 -m venv .venv
 ```
 Optionally make it the system `tau`: run `tools/launcher/install.sh`, which installs
 the launcher to `~/.tau/agent/bin/tau` and writes a `~/.tau/agent/port-tau` pointer file
-with this checkout's venv path. The launcher also honors `$TAU_PORT_TAU` and falls back
-to the preserved Node build.
+with this checkout's venv path. The launcher also honors `$TAU_PORT_TAU`.
 
 ## Running
 
