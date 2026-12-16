@@ -12,7 +12,7 @@ from ..hashline.hash import line_hashes
 from ..hashline.hasher import line_checksum
 from ..hashline.apply import changed_range
 from ..replace_diff import gen_diff, gen_patch, spans_from_hashes
-from ..response import build_metrics
+from ..response import build_metrics, echo_block
 from ..prompts import load_p, load_guidelines
 from ..edit_common import with_undo_prompts, DEFAULT_EDIT_FLAGS
 from ..config import get_diff_context_lines
@@ -139,6 +139,9 @@ def reg_undo(api, flags=None):
             parts.append("The file was deleted; restored it from undo history.")
         if lines_added > 0 or lines_removed > 0:
             parts.append(f"Removed {lines_added} line(s), restored {lines_removed} line(s).")
+        echoed = echo_block(undo_diff)
+        if echoed:
+            parts.append("\n" + echoed.strip("\n") + "\n")
         parts.append("Call read for fresh anchors.")
         reclaim = anchor_registry.format_anchor_reclaim_notice(anchor_registry.take_reclaimed_paths())
         if reclaim:

@@ -37,12 +37,22 @@ def _result_text(result) -> str:
 _BATCH_HEADER_RE = re.compile(r"^batch \d+:\n")
 
 
+_SUMMARY_CUTS = ("\n\nDiff (", "\n\nWarnings:\n", "\n\nHints:\n")
+
+
 def _extract_summary(text):
-    """The model-facing summary line, if the text carries one (no anchor rows)."""
-    if not text or "│" in text:
+    """The model-facing summary lines: the head of the text, before the echoed diff or notices."""
+    if not text:
         return None
-    match = re.search(r"\n\n(?:Warnings|Hints):\n", text)
-    summary = text[: match.start()] if match else text
+    cut = len(text)
+    for marker in _SUMMARY_CUTS:
+        index = text.find(marker)
+        if 0 <= index < cut:
+            cut = index
+    summary = text[:cut]
+    # A batch result's leading "[batch N: ...]" is already drawn from the diff header.
+    if re.match(r"^\[batch \d+:.*\]$", summary.split("\n", 1)[0]):
+        return None
     return summary if summary else None
 
 

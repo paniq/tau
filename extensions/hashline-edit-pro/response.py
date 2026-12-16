@@ -1,9 +1,10 @@
 """Port of src/replace-response.ts — tool-result text and details for edit tools.
 
-The model-facing text of an edit is a short summary ("Successfully replaced in
-<path>. Added N line(s), removed M line(s)."), not the diff itself: the diff
-lives in ``details`` and the TUI renders it from there. ``details.metrics`` is
-what lets the TUI recognise an applied edit and draw the numbered gutter.
+The model-facing text of an edit is a one-line summary ("Successfully replaced in
+<path>. Added N line(s), removed M line(s).") followed by the anchored diff of the changed
+range, so the model can see which lines its anchors hit. The same diff, unclipped, lives in
+``details`` for the TUI, and ``details.metrics`` is what lets the TUI recognise an applied
+edit and draw the numbered gutter.
 """
 
 from __future__ import annotations
@@ -50,6 +51,41 @@ def _hint_block(hints):
     if not hints:
         return ""
     return "\n\nHints:\n" + "\n".join(hints)
+
+ECHO_MAX_LINES = 80
+ECHO_MAX_BYTES = 8 * 1024
+
+
+def echo_diff(diff: str, max_lines: int = ECHO_MAX_LINES, max_bytes: int = ECHO_MAX_BYTES) -> str:
+    """The anchored diff rows an edit result echoes back to the model, clipped to a budget.
+
+    Returns "" when there is nothing to echo. When the diff is bigger than the budget the echo
+    keeps its head and ends with a marker saying how many lines were dropped.
+    """
+    if not diff:
+        return ""
+    lines = diff.split("\n")
+    if len(lines) <= max_lines and len(diff.encode("utf-8")) <= max_bytes:
+        return diff
+    kept = []
+    used = 0
+    for line in lines:
+        row = len(line.encode("utf-8")) + 1
+        if len(kept) >= max_lines or used + row > max_bytes:
+            break
+        kept.append(line)
+        used += row
+    omitted = len(lines) - len(kept)
+    kept.append(f"... [{omitted} more diff line(s) not shown. Call read to see the current file.]")
+    return "\n".join(kept)
+
+
+def echo_block(diff: str) -> str:
+    """Summary-line companion: the echoed diff with a one-line legend, or "" if empty."""
+    echoed = echo_diff(diff)
+    if not echoed:
+        return ""
+    return "\n\nDiff (- removed, + added, space unchanged):\n" + echoed
 
 
 def split_notices(notices):
@@ -133,17 +169,16 @@ def build_changed(
         line_summary = f" Added {added_lines} line(s), removed {removed_lines} line(s)."
     else:
         line_summary = ""
+    echo = echo_block(diff_result["diff"])
     if not result_lines:
         empty_anchor = result_hashes[0] if result_hashes else None
         if empty_anchor is not None:
-            text = f"File is empty. Use replace on {empty_anchor}{HASH_SEP} to insert content."
+            head = f"File is empty. Use replace on {empty_anchor}{HASH_SEP} to insert content."
         else:
-            text = "File is empty. Use replace to insert content."
-    elif notices_block:
-        text = f"{success_prefix}{line_summary}{notices_block}"
+            head = "File is empty. Use replace to insert content."
     else:
-        text = f"{success_prefix}{line_summary}"
-
+        head = f"{success_prefix}{line_summary}"
+    text = f"{head}{echo}{notices_block}"
     first_changed_line = edit_meta.get("first_changed_line")
     if first_changed_line is None:
         first_changed_line = diff_result.get("firstChangedLine")
@@ -225,5 +260,9 @@ def build_cross_move_response(source_display, dest_display, source_details, dest
         details["patchTruncated"] = True
     if warnings:
         details["warnings"] = list(warnings)
-    text = f"Successfully moved {moved_lines} line(s) from {source_display} to {dest_display}.{warning_block}"
+    text = (
+        f"Successfully moved {moved_lines} line(s) from {source_display} to {dest_display}."
+        + echo_block(details["diff"])
+        + warning_block
+    )
     return text, details

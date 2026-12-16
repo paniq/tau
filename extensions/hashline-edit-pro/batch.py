@@ -48,6 +48,7 @@ from .edit_common import throw_if_strict_input, try_resolve_edit_target
 from .fs_write import write_atomic, resolve_in_cwd
 from .replace_diff import gen_diff, spans_from_hashes
 from .served import serve_rows, served_hashes_from_diff
+from .response import echo_block
 from . import anchor_registry
 from . import hash_store, pre_edit_snapshot
 BATCHABLE_CALLS = {"replace", "insert", "replace_match", "copy", "move"}
@@ -343,6 +344,7 @@ def finish_batch(member, signal) -> None:
     diff_result = gen_diff(base["content"], composed, get_diff_context_lines(), result_hashes, base["hashes"], None, spans)
     line_numbers = list(diff_result["lineNumbers"])
     diff = diff_result["diff"]
+    echoed_diff = diff  # before the TUI-only header is prepended
     # The TUI splits this header off the diff and colors it as a warning.
     if diff:
         diff = f"batch {member['display']}:\n{diff}"
@@ -356,7 +358,10 @@ def finish_batch(member, signal) -> None:
 
     _discard(state)
     header = f"[batch {member['display']}: {member['size']} edit(s) applied as one]"
-    parts = [header, diff]
+    echoed = echo_block(echoed_diff)
+    parts = [header]
+    if echoed:
+        parts.append(echoed.strip("\n"))
     if warnings:
         parts.append("\n".join(warnings))
     return AgentToolResult(

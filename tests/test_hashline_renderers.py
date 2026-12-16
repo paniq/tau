@@ -126,6 +126,19 @@ class EditResultTest(ExtensionTestCase):
         lines = self.plain(self.renderers.render_edit_result(result, self.theme, {}))
         self.assertEqual(lines, ["x", "", "-aaaac│one", "", "Warnings:", "[W_STUFF] careful"])
 
+    def test_the_echoed_diff_does_not_swallow_the_summary(self):
+        """Edit results now carry anchor rows; the summary line still renders above the diff."""
+        text = (
+            "Successfully replaced in a.txt. Added 1 line(s), removed 1 line(s).\n\n"
+            "Diff (- removed, + added, space unchanged):\n"
+            "  atsux│alpha\n-aaaac│beta\n+zzzzz│BETA"
+        )
+        result = text_result(text, {"diff": "  atsux│alpha\n-aaaac│beta\n+zzzzz│BETA", "diffLineNumbers": [1, 2, 2]})
+        lines = self.plain(self.renderers.render_edit_result(result, self.theme, {}))
+        self.assertEqual(lines[0], "Successfully replaced in a.txt. Added 1 line(s), removed 1 line(s).")
+        self.assertEqual(lines[2], "1 │   atsux│alpha")
+        # The echoed rows are not drawn a second time.
+        self.assertEqual(sum(1 for line in lines if "atsux" in line), 1)
     def test_errors_render_the_message_only(self):
         result = text_result("[E_STALE_ANCHOR] gone", {"diff": "-aaaac│one"})
         lines = self.plain(self.renderers.render_edit_result(result, self.theme, {"isError": True}))

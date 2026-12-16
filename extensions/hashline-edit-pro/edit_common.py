@@ -187,9 +187,9 @@ def _path_guideline(flags) -> str:
 def _diff_guideline(flags) -> str:
     tools = _join_ops(_gated_ops(_SHARED_DIFF_OPS, flags), backtick=True)
     return (
-        f"{tools}: in the post-edit diff, `-anchor│` rows are dead anchors; `+anchor│` and ` anchor│` rows carry "
-        "live anchors for the next edit. Rows the diff does not show keep their anchors, so a follow-up edit on them "
-        "needs no re-read."
+        f"{tools}: each result echoes the range it changed as an anchored diff. `-anchor│` rows are dead anchors; "
+        "`+anchor│` and ` anchor│` rows carry live anchors for the next edit. Rows the echo does not show keep "
+        "their anchors, so a follow-up edit on them needs no re-read."
     )
 
 
