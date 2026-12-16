@@ -161,11 +161,12 @@ class QueueFollowUpTest(unittest.TestCase):
         self.app = SimpleNamespace(
             editor=Editor(),
             _running_flag=True,
-            _pending_images=[],
+            _pending_attachments=[],
             session=self.session,
             _refresh_transcript=lambda: None,
             _mark_dirty=lambda: None,
         )
+        self.app._take_attachments = lambda: InteractiveApp._take_attachments(self.app)
         bound = InteractiveApp._queue_followup
         self.app._queue_followup = lambda: bound(self.app)
 

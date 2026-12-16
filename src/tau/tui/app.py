@@ -19,13 +19,16 @@ import os
 import re
 import shutil
 import select
+import shlex
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 import threading
 import tty
 import time
+import uuid
 from typing import List, Optional, Tuple
 
 from .markdown import _split_wrappable, _split_wrappable_spans
@@ -2130,12 +2133,73 @@ BUILTIN_COMMANDS = {
     "/session": "Show session info",
     "/clear": "Clear the transcript view",
     "/compact": "Compact the session context",
+    "/attach": "Attach a file to the next prompt",
     "/resume": "Resume another session",
     "/tree": "Browse and jump to session branches",
     "/mcp": "Show MCP server status",
     "/trust": "Trust or distrust this project",
     "/settings": "Open the settings selector",
 }
+
+_CLIPBOARD_IMAGE_TYPES = ("image/png", "image/jpeg", "image/webp", "image/gif")
+_CLIPBOARD_IMAGE_EXTS = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif"}
+_IMAGE_MIME_BY_EXT = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp", "gif": "image/gif"}
+
+
+def _pick_clipboard_image_type(types) -> Optional[str]:
+    for preferred in _CLIPBOARD_IMAGE_TYPES:
+        if preferred in types:
+            return preferred
+    return None
+
+
+def _clipboard_image() -> Optional[Tuple[bytes, str]]:
+    """Read an image from the system clipboard as (bytes, file extension), or None."""
+    if shutil.which("wl-paste"):
+        try:
+            listing = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True, timeout=5)
+            if listing.returncode == 0:
+                mime = _pick_clipboard_image_type([line.strip() for line in listing.stdout.splitlines()])
+                if mime:
+                    data = subprocess.run(["wl-paste", "--type", mime, "--no-newline"], capture_output=True, timeout=5)
+                    if data.returncode == 0 and data.stdout:
+                        return data.stdout, _CLIPBOARD_IMAGE_EXTS[mime]
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if shutil.which("xclip"):
+        try:
+            targets = subprocess.run(
+                ["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if targets.returncode == 0:
+                mime = _pick_clipboard_image_type(targets.stdout.split())
+                if mime:
+                    data = subprocess.run(
+                        ["xclip", "-selection", "clipboard", "-t", mime, "-o"],
+                        capture_output=True, timeout=5,
+                    )
+                    if data.returncode == 0 and data.stdout:
+                        return data.stdout, _CLIPBOARD_IMAGE_EXTS[mime]
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return None
+
+
+def _attachment_blocks(paths: List[str]) -> List[dict]:
+    """Turn queued attachment paths into user-content blocks. Image files become
+    image blocks; any other file is included as text."""
+    blocks: List[dict] = []
+    for path in paths:
+        ext = os.path.splitext(path)[1].lower().lstrip(".")
+        mime = _IMAGE_MIME_BY_EXT.get(ext)
+        with open(path, "rb") as handle:
+            data = handle.read()
+        if mime:
+            blocks.append({"type": "image", "data": base64.b64encode(data).decode(), "mimeType": mime})
+        else:
+            blocks.append({"type": "text", "text": f"Contents of {path}:\n{data.decode('utf-8', 'replace')}"})
+    return blocks
 
 
 _LOVELY_MERMAID_CANDIDATES = (
@@ -2257,7 +2321,7 @@ class InteractiveApp:
         self.overlay: Optional[dict] = None
         self._slash_lock = False
         self._transmitted: set = set()
-        self._pending_images: list = []
+        self._pending_attachments: List[str] = []
         self._search: Optional[str] = None
         self._search_pos = 0
         self._overlay_filter = ""
@@ -2715,6 +2779,9 @@ class InteractiveApp:
             else:
                 stats_line = t.style(stats_left, fg="dim")
         lines.append(stats_line)
+        if self._pending_attachments:
+            names = ", ".join(os.path.basename(p) for p in self._pending_attachments)
+            lines.append(t.style(" attached: " + _truncate_to_width(names, width - 11), fg="muted"))
         if self.status_text:
             # Status gets its own footer line; appended to the full-width stats line
             # it would wrap off-screen.
@@ -2958,20 +3025,20 @@ class InteractiveApp:
             if proc.returncode == 0 and proc.stdout:
                 self.editor.paste(proc.stdout)
                 return
-        # Image clipboard: attach it to the next prompt instead.
-        try:
-            proc = subprocess.run(
-                ["xclip", "-selection", "clipboard", "-t", "image/png", "-o"],
-                capture_output=True, timeout=5,
-            )
-            if proc.returncode == 0 and proc.stdout:
-                self._pending_images.append(
-                    {"type": "image", "data": base64.b64encode(proc.stdout).decode(), "mimeType": "image/png"}
-                )
-                self.status_text = "image attached"
+        # Image clipboard: write it to a temp file and insert the path, like the original.
+        image = _clipboard_image()
+        if image:
+            data, ext = image
+            path = os.path.join(tempfile.gettempdir(), f"tau-clipboard-{uuid.uuid4().hex}.{ext}")
+            try:
+                with open(path, "wb") as handle:
+                    handle.write(data)
+            except OSError as error:
+                self.status_text = f"could not write clipboard image: {error}"
                 return
-        except (OSError, subprocess.SubprocessError):
-            pass
+            self.editor.paste(path)
+            self.status_text = f"pasted image to {path}"
+            return
         self.editor.paste()
 
     def _apply_selection_highlight(self, line: str, c0: int, c1: int) -> str:
@@ -3112,7 +3179,7 @@ class InteractiveApp:
     def _submit(self):
         self._slash_menu = None
         text = self.editor.text().strip()
-        if not text and not self._pending_images:
+        if not text and not self._pending_attachments:
             return
         self.editor.clear()
         if text.startswith("!"):
@@ -3124,14 +3191,19 @@ class InteractiveApp:
             self._worker = threading.Thread(target=self._run_bash, args=(command, exclude), daemon=True)
             self._worker.start()
             return
-        images = self._pending_images or None
-        self._pending_images = []
         self._mouse_sel = None
         if self._handle_command(text):
             return
+        images, ok = self._take_attachments()
+        if not ok:
+            self.editor.set_text(text)
+            self._mark_dirty()
+            return
+        images = images or None
         if self._running_flag:
             # Queue as a follow-up / steering message.
-            self.session.steer({"role": "user", "content": [{"type": "text", "text": text}], "timestamp": _now()})
+            content = [{"type": "text", "text": text}] + (images or [])
+            self.session.steer({"role": "user", "content": content, "timestamp": _now()})
             self.status_text = "queued"
             self.editor.clear()
             self._mark_dirty()
@@ -3636,17 +3708,20 @@ class InteractiveApp:
 
     def _queue_followup(self):
         text = self.editor.text().strip()
-        if not text:
+        if not text and not self._pending_attachments:
             return
         self.editor.clear()
+        images, ok = self._take_attachments()
+        if not ok:
+            self.editor.set_text(text)
+            self._mark_dirty()
+            return
+        images = images or None
         if self._running_flag:
-            self.session.follow_up(
-                {"role": "user", "content": [{"type": "text", "text": text}], "timestamp": _now()}
-            )
+            content = [{"type": "text", "text": text}] + (images or [])
+            self.session.follow_up({"role": "user", "content": content, "timestamp": _now()})
             self.status_text = "queued"
         else:
-            images = self._pending_images or None
-            self._pending_images = []
             self._refresh_transcript()
             self._worker = threading.Thread(target=self._run_worker, args=(text, images), daemon=True)
             self._worker.start()
@@ -4216,6 +4291,8 @@ class InteractiveApp:
         elif cmd == "/resume":
             self._overlay_filter = ""
             self._open_overlay("sessions")
+        elif cmd == "/attach":
+            self._attach_files(arg)
         else:
             host = getattr(self.session, "extension_host", None)
             ext_cmd = host.get_commands().get(cmd[1:]) if host is not None else None
@@ -4228,6 +4305,40 @@ class InteractiveApp:
                 self.status_text = f"unknown command: {cmd} (try /help)"
         self._mark_dirty()
         return True
+
+    def _take_attachments(self) -> Tuple[List[dict], bool]:
+        """Pop files queued via /attach into user-content blocks. The bool is
+        False when a queued file could not be read."""
+        if not self._pending_attachments:
+            return [], True
+        paths = self._pending_attachments
+        self._pending_attachments = []
+        try:
+            return _attachment_blocks(paths), True
+        except OSError as error:
+            self.status_text = f"attach failed: {error}"
+            return [], False
+
+    def _attach_files(self, arg: str):
+        """/attach <path> [path ...]: queue files for the next non-command prompt."""
+        if not arg.strip():
+            self.status_text = "usage: /attach <path> [path ...]"
+            return
+        try:
+            parts = shlex.split(arg)
+        except ValueError:
+            parts = arg.split()
+        paths = []
+        for raw in parts:
+            path = os.path.expanduser(raw)
+            if not os.path.isfile(path):
+                self.status_text = f"attach: not a file: {raw}"
+                return
+            paths.append(path)
+        self._pending_attachments.extend(paths)
+        names = ", ".join(os.path.basename(p) for p in paths)
+        count = len(self._pending_attachments)
+        self.status_text = f"attached {names} ({count} queued for the next prompt)"
 
     def _footer_model(self) -> str:
         model = self.session.agent.model

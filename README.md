@@ -61,7 +61,8 @@ State lives in `~/.tau/agent/`: `models.json` (provider registry), `settings.jso
 - **TUI** — slash-command completion with fuzzy and filesystem-path matching, in-app
   search, mouse text selection with copy-on-select, LaTeX math, mermaid diagrams (rendered
   through node when available), model/thinking/settings overlays, queued follow-up
-  messages (`alt+enter`), bash mode (`!cmd`), clipboard copy/paste including images, and
+  messages (`alt+enter`), bash mode (`!cmd`), clipboard copy/paste (pasted images land as
+  temp-file paths), `/attach` for queueing files with the next prompt, and
   dark/light themes. The kitty keyboard protocol is requested on startup, so modified keys
   such as shift+return arrive distinctly where the terminal supports it.
 - **Markdown** — headings, nested and ordered lists, tables, blockquotes, fenced code with
