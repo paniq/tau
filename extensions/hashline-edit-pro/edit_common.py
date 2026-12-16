@@ -59,7 +59,7 @@ def stale_anchor_message(hash_value: str, next_text: str = "Call read() on the t
     if anchor_registry.owner_of(hash_value) is not None:
         state = "is stale: it was valid earlier in this session, but its line was edited or its anchors were freed since."
     else:
-        state = "was never served in this session, so it addresses no line here."
+        state = "is not a live anchor in this session: it was either never served, or a write freed it since."
     return f'[E_STALE_ANCHOR] "{hash_value}" {state} {next_text}'
 
 
