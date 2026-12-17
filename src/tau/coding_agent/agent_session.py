@@ -74,6 +74,7 @@ class AgentSession:
         append_system_prompt: Optional[list] = None,
         skills: Optional[list] = None,
         no_context_files: bool = False,
+        no_role_prompt: bool = False,
     ):
         self.agent = agent
         self.session_manager = session_manager
@@ -97,6 +98,7 @@ class AgentSession:
         self._extra_prompt_sections: dict = {}
         # Seed the transcript from the session.
         self.no_context_files = no_context_files
+        self.no_role_prompt = no_role_prompt
         self._context_files = [] if no_context_files else load_project_context_files(cwd, self.agent_dir)
         self._append_system_prompt = _load_append_system_prompt(
             cwd, self.agent_dir, append_system_prompt, skip_file_sources=no_context_files
@@ -204,6 +206,7 @@ class AgentSession:
                 "toolSnippets": tool_snippets,
                 "toolGuidelines": dict(self._tool_prompt_guidelines),
                 "sections": dict(self._extra_prompt_sections),
+                "noRolePrompt": self.no_role_prompt,
             }
         )
 
@@ -484,6 +487,7 @@ def create_agent_session(
     load_extensions: bool = True,
     no_context_files: bool = False,
     no_builtin_tools: bool = False,
+    no_role_prompt: bool = False,
 ) -> AgentSession:
     """Port of createAgentSession: build the session with model, tools, and persistence metadata."""
     cwd = os.path.realpath(cwd)
@@ -542,6 +546,7 @@ def create_agent_session(
         append_system_prompt=append_system_prompt,
         skills=skills,
         no_context_files=no_context_files,
+        no_role_prompt=no_role_prompt,
     )
     session.load_extensions = load_extensions
     # Register tools.

@@ -57,6 +57,7 @@ class Args:
     use_theme: Optional[str] = None
     no_themes: bool = False
     no_context_files: bool = False
+    no_role_prompt: bool = False
     list_models: Optional[object] = None
     offline: bool = False
     tui_mode: Optional[str] = None
@@ -209,6 +210,8 @@ def parse_args(args: list) -> Args:
             result.no_themes = True
         elif arg in ("--no-context-files", "-nc"):
             result.no_context_files = True
+        elif arg == "--no-role-prompt":
+            result.no_role_prompt = True
         elif arg == "--list-models":
             if i + 1 < len(args) and not args[i + 1].startswith("-") and not args[i + 1].startswith("@"):
                 i += 1
@@ -308,6 +311,7 @@ def print_help() -> None:
   --use-theme <name[/name]>      Set the initial interactive theme for this run
   --no-themes                    Disable theme discovery and loading
   --no-context-files, -nc        Disable AGENTS.md, CLAUDE.md, and APPEND_SYSTEM.md loading
+  --no-role-prompt               Omit the default preamble, generic rules, and docs sections
   --export <file> [output]       Export session file to HTML and exit
   --list-models [search]         List available models (with optional fuzzy search)
   --verbose                      Force verbose startup (overrides quietStartup setting)

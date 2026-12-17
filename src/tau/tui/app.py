@@ -4053,6 +4053,7 @@ class InteractiveApp:
             agent_dir=self.session.agent_dir,
             no_context_files=self.session.no_context_files,
             load_extensions=getattr(self.session, "load_extensions", True),
+            no_role_prompt=getattr(self.session, "no_role_prompt", False),
         )
         session.subscribe(self._on_session_event)
         self.session = session

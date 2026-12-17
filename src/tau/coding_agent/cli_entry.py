@@ -399,6 +399,7 @@ def main(cli_args: Optional[list] = None) -> int:
         no_skills=parsed.no_skills,
         load_extensions=not parsed.no_extensions,
         no_builtin_tools=parsed.no_builtin_tools,
+        no_role_prompt=parsed.no_role_prompt,
         skill_paths=parsed.skills,
         no_mcp=parsed.no_mcp,
 

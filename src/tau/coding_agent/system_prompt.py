@@ -26,6 +26,7 @@ def normalize_build_system_prompt_options(input: dict) -> dict:
         "toolGuidelines": {name: list(g) for name, g in (input.get("toolGuidelines") or {}).items()},
         "promptGuidelines": list(input.get("promptGuidelines") or []),
         "appendSystemPrompt": input.get("appendSystemPrompt") or "",
+        "noRolePrompt": bool(input.get("noRolePrompt")),
         "sections": dict(input.get("sections") or {}),
         "cwd": input.get("cwd"),
         "contextFiles": [dict(f) for f in (input.get("contextFiles") or [])],
@@ -43,7 +44,7 @@ def _render_project_context(context_files: list) -> str:
     )
 
 
-def _build_rules(selected_tools: list, tool_guidelines: dict, prompt_guidelines: list) -> str:
+def _build_rules(selected_tools: list, tool_guidelines: dict, prompt_guidelines: list, generic_rules: bool = True) -> str:
     rules: list = []
     seen: set = set()
 
@@ -73,8 +74,9 @@ def _build_rules(selected_tools: list, tool_guidelines: dict, prompt_guidelines:
             add_rule(rule)
     for rule in prompt_guidelines:
         add_rule(rule)
-    add_rule("Be concise in your responses")
-    add_rule("Show file paths clearly when working with files")
+    if generic_rules:
+        add_rule("Be concise in your responses")
+        add_rule("Show file paths clearly when working with files")
     return "\n".join(f"- {rule}" for rule in rules)
 
 
@@ -121,6 +123,7 @@ def build_system_prompt_sections(input: dict) -> dict:
     cwd = options["cwd"]
     context_files = options["contextFiles"]
     skills = options["skills"]
+    no_role_prompt = options["noRolePrompt"]
 
     for name in custom_sections:
         if not SYSTEM_PROMPT_SECTION_NAME.match(name) or name == "preamble":
@@ -131,16 +134,21 @@ def build_system_prompt_sections(input: dict) -> dict:
     if custom_prompt:
         prompt_sections["preamble"] = custom_prompt
     else:
-        prompt_sections["preamble"] = (
-            "You are a coding assistant running inside tau, a coding agent harness. "
-            "Help users inspect files, run commands, and modify code."
-        )
+        if not no_role_prompt:
+            prompt_sections["preamble"] = (
+                "You are a coding assistant running inside tau, a coding agent harness. "
+                "Help users inspect files, run commands, and modify code."
+            )
         visible_tools = [name for name in declared_tools if tool_snippets.get(name)]
         tools = "\n".join(f"- {name}: {tool_snippets[name]}" for name in visible_tools) if visible_tools else "(none)"
         prompt_sections["tools"] = f"{tools}\n\nAdditional tools may be available."
-        prompt_sections["rules"] = _build_rules(declared_tools, tool_guidelines, prompt_guidelines)
+        rules_text = _build_rules(
+            declared_tools, tool_guidelines, prompt_guidelines, generic_rules=not no_role_prompt
+        )
+        if rules_text:
+            prompt_sections["rules"] = rules_text
         docs_section = _build_docs_section()
-        if docs_section:
+        if docs_section and not no_role_prompt:
             prompt_sections["docs"] = docs_section
 
     if append_system_prompt:
@@ -157,12 +165,15 @@ def build_system_prompt_sections(input: dict) -> dict:
         skills_prompt = format_skills_for_prompt(skills, skill_file_read_tool).strip()
         if skills_prompt:
             prompt_sections["skills"] = skills_prompt
-    prompt_sections["cwd"] = cwd.replace("\\", "/")
+    if declared_tools:
+        prompt_sections["cwd"] = cwd.replace("\\", "/")
     for name, content in custom_sections.items():
         if content:
             prompt_sections[name] = content
 
-    sections = {"preamble": prompt_sections["preamble"]}
+    sections = {}
+    if "preamble" in prompt_sections:
+        sections["preamble"] = prompt_sections["preamble"]
     for name, content in prompt_sections.items():
         if name != "preamble":
             sections[name] = f"<{name}>\n{content}\n</{name}>"
