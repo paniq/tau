@@ -29,7 +29,20 @@ def load_extension():
     )
     module = importlib.util.module_from_spec(spec)
     sys.modules[PACKAGE_NAME] = module
-    spec.loader.exec_module(module)
+    try:
+        spec.loader.exec_module(module)
+    except ModuleNotFoundError as error:
+        # exec_module failed midway, leaving a half-built package in sys.modules. Drop it
+        # so the next attempt starts clean, and name the missing dependency instead of
+        # letting later tests see AttributeError on an incomplete module.
+        sys.modules.pop(PACKAGE_NAME, None)
+        for name in [n for n in sys.modules if n.startswith(PACKAGE_NAME + ".")]:
+            del sys.modules[name]
+        raise ModuleNotFoundError(
+            f"Could not load the hashline-edit-pro extension: missing dependency {error.name!r}. "
+            "Run the suite in the project venv (.venv/bin/python3 -m unittest discover), "
+            "or install the dependency into this environment."
+        ) from error
     return module
 
 

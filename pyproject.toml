@@ -10,8 +10,10 @@ requires-python = ">=3.12"
 dependencies = []
 
 [project.optional-dependencies]
-# Development only; the runtime stays standard library.
+# Development only; the core runtime stays standard library.
 dev = ["ruff"]
+# The bundled hashline-edit-pro extension imports xxhash when it loads.
+extension = ["xxhash"]
 
 [project.scripts]
 tau = "tau.coding_agent.cli_entry:main"
