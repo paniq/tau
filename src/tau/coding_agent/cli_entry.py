@@ -367,7 +367,8 @@ def main(cli_args: Optional[list] = None) -> int:
     elif parsed.tools:
         tool_names = parsed.tools
     elif parsed.exclude_tools:
-        tool_names = [t for t in ["read", "bash", "edit", "write"] if t not in parsed.exclude_tools]
+        builtin_defaults = [] if parsed.no_builtin_tools else ["read", "bash", "edit", "write"]
+        tool_names = [t for t in builtin_defaults if t not in parsed.exclude_tools]
 
     custom_system_prompt = parsed.system_prompt
     append_system_prompt_values = parsed.append_system_prompt
@@ -397,6 +398,7 @@ def main(cli_args: Optional[list] = None) -> int:
         no_context_files=parsed.no_context_files,
         no_skills=parsed.no_skills,
         load_extensions=not parsed.no_extensions,
+        no_builtin_tools=parsed.no_builtin_tools,
         skill_paths=parsed.skills,
         no_mcp=parsed.no_mcp,
 

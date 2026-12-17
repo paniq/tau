@@ -16,7 +16,11 @@ def normalize_build_system_prompt_options(input: dict) -> dict:
     return {
         "customPrompt": input.get("customPrompt"),
         "forceSystemPrompt": input.get("forceSystemPrompt"),
-        "selectedTools": list(input.get("selectedTools") or ["read", "bash", "edit", "write"]),
+        "selectedTools": (
+            list(input["selectedTools"])
+            if input.get("selectedTools") is not None
+            else ["read", "bash", "edit", "write"]
+        ),
         "hiddenTools": list(input.get("hiddenTools") or []),
         "toolSnippets": dict(input.get("toolSnippets") or {}),
         "toolGuidelines": {name: list(g) for name, g in (input.get("toolGuidelines") or {}).items()},

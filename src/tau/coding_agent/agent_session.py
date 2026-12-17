@@ -483,6 +483,7 @@ def create_agent_session(
     has_ui: bool = False,
     load_extensions: bool = True,
     no_context_files: bool = False,
+    no_builtin_tools: bool = False,
 ) -> AgentSession:
     """Port of createAgentSession: build the session with model, tools, and persistence metadata."""
     cwd = os.path.realpath(cwd)
@@ -576,7 +577,8 @@ def create_agent_session(
             session_manager.append_model_change(model.provider, model.id)
         session_manager.append_thinking_level_change(thinking_level)
 
-    session.set_active_tools_by_name(tool_names if tool_names is not None else ["read", "bash", "edit", "write"])
+    default_tools = [] if no_builtin_tools else ["read", "bash", "edit", "write"]
+    session.set_active_tools_by_name(tool_names if tool_names is not None else default_tools)
 
 
     # Extensions: discover packages/dirs, register their tools and commands.

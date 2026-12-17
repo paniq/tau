@@ -974,6 +974,12 @@ class McpManager:
     def _update_prompt_section(self):
         """The `mcp_servers` section lists the enabled servers whose tools are not declared,
         so the model knows they exist and can find them with tool_search."""
+        if not self.allow_tools:
+            # No tools are active, so tool_search never activates; listing servers would
+            # advertise tools the model cannot reach.
+            self.session._extra_prompt_sections.pop("mcp_servers", None)
+            self.session._rebuild_system_prompt(self.session.get_active_tool_names())
+            return
         listings = []
         for state in self.servers:
             if not self._is_enabled(state):
