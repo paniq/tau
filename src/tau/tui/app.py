@@ -2600,7 +2600,7 @@ class InteractiveApp:
         # basenames are listed for visual parity.
         packages = self.session.settings_manager.get("packages") or []
         ext_labels = sorted(os.path.basename(str(package)) for package in packages)
-        if ext_labels:
+        if ext_labels and getattr(self.session, "load_extensions", True):
             lines.append(t.style("[Extensions]", fg="mdHeading"))
             lines.append(t.style("  " + ", ".join(ext_labels), fg="dim"))
             lines.append("")
