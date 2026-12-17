@@ -21,6 +21,7 @@ SNIPPETS = {"read": ("Read file contents",)}
 class NoRolePromptTest(unittest.TestCase):
     def test_the_flag_parses(self):
         self.assertTrue(parse_args(["--no-role-prompt"]).no_role_prompt)
+        self.assertTrue(parse_args(["-nrp"]).no_role_prompt)
         self.assertFalse(parse_args([]).no_role_prompt)
 
     def test_the_flag_drops_preamble_docs_and_generic_rules(self):
