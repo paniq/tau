@@ -141,7 +141,9 @@ def build_system_prompt_sections(input: dict) -> dict:
             )
         visible_tools = [name for name in declared_tools if tool_snippets.get(name)]
         tools = "\n".join(f"- {name}: {tool_snippets[name]}" for name in visible_tools) if visible_tools else "(none)"
-        prompt_sections["tools"] = f"{tools}\n\nAdditional tools may be available."
+        if visible_tools:
+            tools += "\n\nAdditional tools may be available."
+        prompt_sections["tools"] = tools
         rules_text = _build_rules(
             declared_tools, tool_guidelines, prompt_guidelines, generic_rules=not no_role_prompt
         )

@@ -2567,9 +2567,12 @@ class InteractiveApp:
                 f" {bottom} {hints}",
                 " " + t.style("Press ctrl+o to show full startup help and loaded resources.", fg="dim"),
                 "",
-                " " + t.style("Tau can explain its own features and look up its docs. Ask it how to use or extend Tau.", fg="dim"),
-                "",
             ])
+            if not getattr(self.session, "no_role_prompt", False):
+                lines.extend([
+                    " " + t.style("Tau can explain its own features and look up its docs. Ask it how to use or extend Tau.", fg="dim"),
+                    "",
+                ])
         if not show_details:
             return lines
 

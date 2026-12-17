@@ -24,6 +24,7 @@ class EmptyToolSetTest(unittest.TestCase):
         })
         self.assertIn("(none)", sections["tools"])
         self.assertNotIn("read:", sections["tools"])
+        self.assertNotIn("Additional tools", sections["tools"])
         self.assertNotIn("Use bash", sections["rules"])
         self.assertNotIn("Use read", sections["rules"])
 
@@ -33,6 +34,7 @@ class EmptyToolSetTest(unittest.TestCase):
             "toolSnippets": {"read": ("Read file contents",)},
         })
         self.assertIn("read:", sections["tools"])
+        self.assertIn("Additional tools", sections["tools"])
 
 
 class NoBuiltinToolsFlagTest(unittest.TestCase):
