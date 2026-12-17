@@ -394,6 +394,7 @@ def main(cli_args: Optional[list] = None) -> int:
         agent_dir=agent_dir,
         custom_system_prompt=custom_system_prompt,
         append_system_prompt=append_system_prompt_values,
+        no_context_files=parsed.no_context_files,
         no_skills=parsed.no_skills,
         skill_paths=parsed.skills,
         no_mcp=parsed.no_mcp,

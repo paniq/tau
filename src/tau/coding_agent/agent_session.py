@@ -31,13 +31,16 @@ from .system_prompt import (
 DEFAULT_THINKING_LEVEL = "medium"
 
 
-def _load_append_system_prompt(cwd: str, agent_dir: str, extra_values=None) -> str:
+def _load_append_system_prompt(cwd: str, agent_dir: str, extra_values=None, skip_file_sources: bool = False) -> str:
     """Port of the resource loader's APPEND_SYSTEM.md handling: project first, then global,
-    then --append-system-prompt values (each read as a file when it names one)."""
-    paths = [
-        os.path.join(cwd, ".tau", "APPEND_SYSTEM.md"),
-        os.path.join(agent_dir, "APPEND_SYSTEM.md"),
-    ]
+    then --append-system-prompt values (each read as a file when it names one).
+    skip_file_sources drops the two APPEND_SYSTEM.md files but keeps extra_values."""
+    paths = []
+    if not skip_file_sources:
+        paths = [
+            os.path.join(cwd, ".tau", "APPEND_SYSTEM.md"),
+            os.path.join(agent_dir, "APPEND_SYSTEM.md"),
+        ]
     parts = []
     for path in paths:
         try:
@@ -70,6 +73,7 @@ class AgentSession:
         custom_system_prompt: Optional[str] = None,
         append_system_prompt: Optional[list] = None,
         skills: Optional[list] = None,
+        no_context_files: bool = False,
     ):
         self.agent = agent
         self.session_manager = session_manager
@@ -92,8 +96,11 @@ class AgentSession:
         self.extension_host = None  # set by ExtensionHost; None when extensions are off
         self._extra_prompt_sections: dict = {}
         # Seed the transcript from the session.
-        self._context_files = load_project_context_files(cwd, self.agent_dir)
-        self._append_system_prompt = _load_append_system_prompt(cwd, self.agent_dir, append_system_prompt)
+        self.no_context_files = no_context_files
+        self._context_files = [] if no_context_files else load_project_context_files(cwd, self.agent_dir)
+        self._append_system_prompt = _load_append_system_prompt(
+            cwd, self.agent_dir, append_system_prompt, skip_file_sources=no_context_files
+        )
         self._custom_system_prompt = custom_system_prompt
         agent.subscribe(self._handle_agent_event)
         self._install_next_turn_refresh()
@@ -475,6 +482,7 @@ def create_agent_session(
     mode: str = "print",
     has_ui: bool = False,
     load_extensions: bool = True,
+    no_context_files: bool = False,
 ) -> AgentSession:
     """Port of createAgentSession: build the session with model, tools, and persistence metadata."""
     cwd = os.path.realpath(cwd)
@@ -532,6 +540,7 @@ def create_agent_session(
         custom_system_prompt=custom_system_prompt,
         append_system_prompt=append_system_prompt,
         skills=skills,
+        no_context_files=no_context_files,
     )
 
     # Register tools.

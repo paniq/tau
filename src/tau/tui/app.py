@@ -2575,10 +2575,11 @@ class InteractiveApp:
 
         # [Context]: context files plus APPEND_SYSTEM.md sources.
         context_paths = [cf["path"] for cf in self.session._context_files]
-        for path in (
+        append_paths = () if self.session.no_context_files else (
             os.path.join(self.session.cwd, ".tau", "APPEND_SYSTEM.md"),
             os.path.join(self.session.agent_dir, "APPEND_SYSTEM.md"),
-        ):
+        )
+        for path in append_paths:
             if os.path.isfile(path):
                 context_paths.append(path)
         if context_paths:
@@ -4050,6 +4051,7 @@ class InteractiveApp:
             settings_manager=self.session.settings_manager,
             model_runtime=self.session.model_runtime,
             agent_dir=self.session.agent_dir,
+            no_context_files=self.session.no_context_files,
         )
         session.subscribe(self._on_session_event)
         self.session = session
