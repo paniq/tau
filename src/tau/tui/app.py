@@ -4052,6 +4052,7 @@ class InteractiveApp:
             model_runtime=self.session.model_runtime,
             agent_dir=self.session.agent_dir,
             no_context_files=self.session.no_context_files,
+            load_extensions=getattr(self.session, "load_extensions", True),
         )
         session.subscribe(self._on_session_event)
         self.session = session

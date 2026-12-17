@@ -542,7 +542,7 @@ def create_agent_session(
         skills=skills,
         no_context_files=no_context_files,
     )
-
+    session.load_extensions = load_extensions
     # Register tools.
     if create_tools is None:
         from .tools import create_coding_tools

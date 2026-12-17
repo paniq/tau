@@ -396,6 +396,7 @@ def main(cli_args: Optional[list] = None) -> int:
         append_system_prompt=append_system_prompt_values,
         no_context_files=parsed.no_context_files,
         no_skills=parsed.no_skills,
+        load_extensions=not parsed.no_extensions,
         skill_paths=parsed.skills,
         no_mcp=parsed.no_mcp,
 
