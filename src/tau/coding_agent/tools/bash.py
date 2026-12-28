@@ -141,7 +141,10 @@ def _exec_local(command, cwd, on_data, signal_=None, timeout=None, env=None, she
             timer.daemon = True
             timer.start()
 
-        # Stream stdout and stderr in threads.
+        # Stream stdout and stderr in threads. Each pump owns its stream and
+        # closes it when the read ends; closing from the main thread while a
+        # pump is blocked in read() would deadlock (the close waits on the
+        # buffer lock the read holds).
         def pump(stream):
             try:
                 while True:
@@ -151,6 +154,11 @@ def _exec_local(command, cwd, on_data, signal_=None, timeout=None, env=None, she
                     on_data(chunk)
             except (OSError, ValueError):
                 pass
+            finally:
+                try:
+                    stream.close()
+                except (OSError, ValueError):
+                    pass
 
         threads = [
             threading.Thread(target=pump, args=(proc.stdout,), daemon=True),
@@ -195,13 +203,9 @@ def _exec_local(command, cwd, on_data, signal_=None, timeout=None, env=None, she
             timer.cancel()
         if signal_ is not None:
             signal_.removeEventListener(on_abort)
-        try:
-            if proc.stdout:
-                proc.stdout.close()
-            if proc.stderr:
-                proc.stderr.close()
-        except OSError:
-            pass
+        # The pipe streams are closed by their pump threads. When a background
+        # process still holds the write end, a pump stays blocked in read() and
+        # its stream must not be closed from here.
 
 
 def _output_file_details(snapshot):
