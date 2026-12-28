@@ -503,7 +503,8 @@ async function loadState() {
 function renderMeta(snapshot) {
   cwdEl.textContent = snapshot.cwd || "";
   cwdEl.title = snapshot.sessionFile ? `${snapshot.cwd}\n${snapshot.sessionFile}` : snapshot.cwd || "";
-  document.title = `${snapshot.sessionName || "tau"} · webtau`;
+  const dirSegments = (snapshot.cwd || "").split("/").filter(Boolean);
+  document.title = dirSegments.length ? `τ · ${dirSegments[dirSegments.length - 1]}` : "τ";
 
   const models = snapshot.models || [];
   modelSelect.replaceChildren();
