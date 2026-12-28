@@ -13,7 +13,7 @@ Runtime source, in load order of importance:
 
 - `src/tau/extensions/loader.py` — discovery and import
 - `src/tau/extensions/api.py` — the `ExtensionAPI` handle
-- `src/tau/extensions/host.py` — how registrations and events reach the session and TUI
+- `src/tau/extensions/host.py` — how registrations and events reach the session and host
 - `src/tau/extensions/context.py` — the context object handlers receive
 - `extensions/hashline-edit-pro/` — a complete, working example
 
@@ -55,8 +55,8 @@ The entry module is activated via `activate(api)`; `setup(api)` is accepted as a
   `description` and `handler(args, ctx)`.
 - `get_active_tools()` / `set_active_tools(names)` — read or replace the list of tool
   names currently offered to the model.
-- `notify(message, level="info")` — show a status message in the TUI. `level` of
-  `"warning"` or `"error"` also reaches stderr in non-interactive mode.
+- `notify(message, level="info")` — print a `"warning"` or `"error"` to stderr; info-level
+  messages are dropped (there is no UI status line).
 - `get_flag(name)` — value of a flag registered by an extension.
 
 ## Tools
@@ -77,8 +77,6 @@ both work):
 | `executionMode` | execution mode string |
 | `defaultActive` | whether the tool is offered immediately (default `true`) |
 | `execute` | the implementation (required) |
-| `renderCall`, `renderResult`, `renderShell` | optional TUI renderers for the call line, result, and shell form |
-| `preview` | optional `(args, ctx, signal) -> {"diff"|"path"|"error"}` function the TUI runs while arguments stream in |
 
 `execute` is called as:
 
@@ -130,17 +128,16 @@ Event handlers and tool executions receive an `ExtensionContext`. It is dict-lik
 (`ctx.get("cwd")`) and attribute-accessible (`ctx.cwd`) at the same time. Dict keys:
 `cwd`, `model`, `sessionManager`, `thinkingLevel`. Everything else is a plain attribute:
 
-- `ctx.ui.notify(message, level)` — status message
-- `ctx.ui.custom(factory, options)` — open a custom TUI overlay built by
-  `factory(app, theme, done)`; `done` closes it
+- `ctx.ui.notify(message, level)` — print a warning or error to stderr
+- `ctx.ui.custom(factory, options)` — no-op; terminal overlays are gone
 - `ctx.is_idle()` — whether the agent is not streaming
 - `ctx.abort()` — interrupt the current run
 - `ctx.has_pending_messages()` — whether follow-up messages are queued
 - `ctx.get_system_prompt()` — the current system prompt string
 - `ctx.shutdown()` — request tau to exit
 - `ctx.signal` — the agent loop's cancellation signal
-- `ctx.hasUI` / `ctx.has_ui` — whether the TUI is attached
-- `ctx.mode` — `"interactive"` or `"print"`
+- `ctx.hasUI` / `ctx.has_ui` — whether a UI front end is present (true under webtau)
+- `ctx.mode` — `"web"` or `"print"`
 
 A fresh context is built for every dispatch, so values such as `model` never go stale.
 

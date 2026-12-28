@@ -17,12 +17,13 @@ extension = ["xxhash"]
 
 [project.scripts]
 tau = "tau.coding_agent.cli_entry:main"
+webtau = "tau.web.cli_entry:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-"tau.tui" = ["themes/*.json"]
+"tau.web" = ["static/*"]
 
 [tool.ruff]
 line-length = 120

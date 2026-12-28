@@ -89,7 +89,7 @@ def _build_docs_section() -> str:
     lines: list = []
     lines.append(
         "Tau documentation (read only when the user asks about the harness itself, its "
-        "extensions, skills, sessions, or TUI):"
+        "extensions, skills, or sessions):"
     )
     lines.append(f"- Main documentation: {readme}")
     docs = get_docs_path()

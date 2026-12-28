@@ -1,8 +1,7 @@
 """Port of cli/args.ts + main.ts + modes/print-mode.ts (CLI entry, print/JSON modes).
 
-Interactive TUI mode is wired but uses a minimal line-based loop until the
-fullscreen TUI port lands; non-TTY always selects print mode, matching
-resolveAppMode().
+`tau` launches the web front end by default. --print, --mode json, or a non-TTY
+stdin/stdout selects the headless print/JSON path instead.
 """
 
 from __future__ import annotations
@@ -247,35 +246,6 @@ def _to_json_event(event: dict) -> dict:
     return result
 
 
-
-
-def _run_interactive(session, settings_manager, initial_message, remaining_messages) -> int:
-    from ..tui.app import InteractiveApp
-
-    theme_name = settings_manager.get_theme() or "dark"
-    show_thinking = settings_manager.show_thinking_block()
-    app = InteractiveApp(session, theme_name=theme_name, show_thinking=show_thinking)
-
-    if getattr(session, "extension_host", None) is not None:
-        session.extension_host.attach_app(app)
-    if getattr(session, "mcp", None) is not None:
-        def _mcp_notify(message, level="info"):
-            app.status_text = message
-            app._mark_dirty()
-
-        session.mcp._notify = _mcp_notify
-    first = initial_message
-    app.run(initial_message=first)
-    # Queue any extra messages given on the command line after the first prompt.
-    for message in remaining_messages:
-        try:
-            session.prompt(message)
-        except Exception:
-            pass
-    if getattr(session, "extension_host", None) is not None:
-        session.extension_host.fire_session_shutdown(reason="quit")
-    return 0
-
 def main(cli_args: Optional[list] = None) -> int:
     args = cli_args if cli_args is not None else sys.argv[1:]
 
@@ -314,6 +284,14 @@ def main(cli_args: Optional[list] = None) -> int:
 
     if parsed.list_models is not None:
         return _list_models(parsed.list_models)
+
+    # Default: launch the web front end. Headless (--print, --mode json, or a
+    # non-TTY stdin/stdout) stays in this process.
+    stdin_is_tty = sys.stdin.isatty()
+    stdout_is_tty = sys.stdout.isatty()
+    if parsed.mode != "json" and not parsed.print and stdin_is_tty and stdout_is_tty:
+        from ..web.cli_entry import main as _web_main
+        return _web_main(filtered)
 
     cwd = os.getcwd()
     agent_dir = get_agent_dir()
@@ -374,16 +352,8 @@ def main(cli_args: Optional[list] = None) -> int:
     append_system_prompt_values = parsed.append_system_prompt
 
 
-    # App mode: rpc not ported; json/print/interactive. Computed before the session so
-    # the extension host knows whether dialog-capable UI is available.
-    stdin_is_tty = sys.stdin.isatty()
-    stdout_is_tty = sys.stdout.isatty()
-    if parsed.mode == "json":
-        app_mode = "json"
-    elif parsed.print or not stdin_is_tty or not stdout_is_tty:
-        app_mode = "print"
-    else:
-        app_mode = "interactive"
+    # Headless only: the web front end was delegated earlier in main().
+    app_mode = "json" if parsed.mode == "json" else "print"
     session = create_agent_session(
         cwd=cwd,
         session_manager=session_manager,
@@ -403,8 +373,8 @@ def main(cli_args: Optional[list] = None) -> int:
         skill_paths=parsed.skills,
         no_mcp=parsed.no_mcp,
 
-        mode="tui" if app_mode == "interactive" else "print",
-        has_ui=app_mode == "interactive",
+        mode="print",
+        has_ui=False,
     )
 
     if parsed.name:
@@ -412,9 +382,6 @@ def main(cli_args: Optional[list] = None) -> int:
 
     initial_message, remaining_messages = _build_initial_message(parsed, parsed.file_args)
 
-
-    if app_mode == "interactive":
-        return _run_interactive(session, settings_manager, initial_message, remaining_messages)
     if getattr(session, "mcp", None) is not None:
         import sys as _sys
 

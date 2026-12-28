@@ -22,15 +22,6 @@ from .write_hook import served_hash_echo_denial
 from .auto_read_all import build_auto_read_all_injection, auto_read_all_budget
 from .constants import AUTO_READ_ALL_CUSTOM_TYPE
 from .batch import plan_assistant_message, register_default_planners, finalize_turn
-from .renderers import (
-    render_edit_call,
-    render_edit_result,
-    render_grep_call,
-    render_grep_result,
-    render_read_call,
-    render_read_result,
-)
-from .preview import PREVIEWS
 from .tools.insert import reg_insert
 from .tools.undo import reg_undo, clear_undo
 from .model_gate import ANCHOR_TOOL_NAMES, model_disabled
@@ -71,24 +62,6 @@ def _auto_read_notice(path: str, cwd: str, mode: str):
     if reclaim:
         text += f"\n\n{reclaim}"
     return text
-
-
-def _with_renderers(defn):
-    """Attach extension-provided TUI renderers so tau's TUI consults them (approach (a))."""
-    name = defn.get("name")
-    if name in ("replace", "replace_match", "insert", "copy", "move", "undo_last_change"):
-        defn["renderCall"] = lambda args, theme, context=None, _t=name: render_edit_call(_t, args, theme, context)
-        defn["renderResult"] = render_edit_result
-    elif name == "read":
-        defn["renderCall"] = render_read_call
-        defn["renderResult"] = render_read_result
-    elif name == "grep":
-        defn["renderCall"] = render_grep_call
-        defn["renderResult"] = render_grep_result
-    preview_fn = PREVIEWS.get(name)
-    if preview_fn is not None:
-        defn["preview"] = preview_fn
-    return defn
 
 
 def _vanilla_read_def(cwd):
@@ -141,7 +114,7 @@ def activate(api):
     register_default_planners()
 
     for register in (reg_read, reg_replace, reg_replace_match, reg_insert, reg_copy, reg_move, reg_grep, reg_undo):
-        api.register_tool(_with_renderers(register(api, flags)))
+        api.register_tool(register(api, flags))
 
     # -- model-gating state (port of index.ts syncModelGate) -----------------------
     gate = {
@@ -159,17 +132,17 @@ def activate(api):
     def _refresh_edit_tools():
         current_flags = current_edit_flags()
         if gate["read_flavor"] != "vanilla":
-            api.register_tool(_with_renderers(reg_read(api, current_flags)))
-        api.register_tool(_with_renderers(reg_replace(api, current_flags)))
-        api.register_tool(_with_renderers(reg_replace_match(api, current_flags)))
-        api.register_tool(_with_renderers(reg_insert(api, current_flags)))
-        api.register_tool(_with_renderers(reg_copy(api, current_flags)))
-        api.register_tool(_with_renderers(reg_move(api, current_flags)))
+            api.register_tool(reg_read(api, current_flags))
+        api.register_tool(reg_replace(api, current_flags))
+        api.register_tool(reg_replace_match(api, current_flags))
+        api.register_tool(reg_insert(api, current_flags))
+        api.register_tool(reg_copy(api, current_flags))
+        api.register_tool(reg_move(api, current_flags))
         if gate["grep_flavor"] == "vanilla" and gate["grep_flavor_cwd"] is not None:
             api.register_tool(_vanilla_grep_def(gate["grep_flavor_cwd"]))
         else:
-            api.register_tool(_with_renderers(reg_grep(api, current_flags)))
-        api.register_tool(_with_renderers(reg_undo(api, current_flags)))
+            api.register_tool(reg_grep(api, current_flags))
+        api.register_tool(reg_undo(api, current_flags))
 
     def sync_model_gate(model, cwd):
         disable_on = gate["disable_on_models"]

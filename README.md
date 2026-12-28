@@ -1,7 +1,7 @@
 # tau
 
-A coding agent that lives in your terminal. It reads and edits code, runs commands, and
-keeps session history, with a fullscreen interactive UI plus one-shot print and JSON modes.
+A coding agent that reads and edits code, runs commands, and keeps session history.
+It runs in the browser by default; one-shot print and JSON modes cover scripting.
 Written in Python with **no runtime dependencies** — standard library only.
 
 ## Install
@@ -19,18 +19,38 @@ with this checkout's venv path. The launcher also honors `$TAU_PORT_TAU`.
 
 ## Running
 
-Interactive, from any project directory:
+`tau` opens the web front end in your browser, from any project directory:
 
 ```bash
 .venv/bin/tau --model local-llama-cpp/llama-cpp-ti
 ```
 
-One-shot, or as a stream of JSONL events for scripting:
+`webtau` is the same server under a second name, and adds `--no-browser` (print the URL
+instead of opening one) and `--port <port>`:
+
+```bash
+.venv/bin/webtau --no-browser
+.venv/bin/tau --port 8080 --model local-llama-cpp/llama-cpp-ti
+```
+
+To script it, run headless with `-p`/`--print` or `--mode json`; a piped stdin/stdout
+selects headless too:
 
 ```bash
 .venv/bin/tau -p "Summarize this repository"
 .venv/bin/tau --mode json -p "List the files in src/"
 ```
+
+`webtau` runs the same session — same flags for model, thinking, sessions, tools,
+extensions, and MCP — behind an HTTP server: a JSON API plus a server-sent-events
+stream that the single-page client renders as a transcript. Tool calls appear as
+collapsible cards with their arguments and results, thinking as a collapsed block,
+and the header carries model, thinking level, a `tools n/m` menu, and the context meter.
+Prompting while a run is in flight queues a steering message; the stop button (or Esc)
+interrupts it.
+
+The server binds to `127.0.0.1` and has no authentication: anything bound elsewhere
+is an unauthenticated agent with a shell in the current directory.
 
 ## Configuration
 
@@ -47,29 +67,24 @@ State lives in `~/.tau/agent/`: `models.json` (provider registry), `settings.jso
   steering and follow-up queues, interrupt.
 - **Tools** — `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, with output
   truncation, accumulation, and a per-file mutation queue. `edit` shows a unified diff;
-  `read` renders images in terminals with kitty graphics.
+  `read` returns images, which the browser UI displays inline.
 - **Extensions** — Python extensions load from `settings.json` `packages` (a line prefixed
   with `#` is commented out). `extensions/hashline-edit-pro` ships with the repo: anchored
   `read`/`replace`/`replace_match`/`insert`/`copy`/`move`/`grep`/`undo_last_change`, where
   every line carries a stable 5-character anchor, edits are rejected on a stale or ambiguous
-  anchor rather than fuzzy-matched, and the TUI shows a live diff preview plus the anchored
-  result.
+  anchor rather than fuzzy-matched. Results carry the anchored diff.
 - **Sessions** — JSONL session files in a tree format (`id`/`parentId`), resume
-  (`--continue`, `--session`), forking, branch navigation (`/tree`: branch connectors,
-  folding, filters, in-tree search, labels), and compaction (`/compact`, plus automatic
+  (`--continue`, `--session`), forking, and compaction (`/compact`, plus automatic
   compaction near the context window limit).
 - **Skills** — discovered from `~/.tau/agent/skills`, `<cwd>/.tau/skills`,
   `<cwd>/.agents/skills`, and `~/.agents/skills`, and injected into the system prompt.
   Project-local skill directories are gated on a per-project trust decision (`/trust`).
-- **TUI** — slash-command completion with fuzzy and filesystem-path matching, in-app
-  search, mouse text selection with copy-on-select, LaTeX math, mermaid diagrams (rendered
-  through node when available), model/thinking/settings overlays, queued follow-up
-  messages (`alt+enter`), bash mode (`!cmd`), clipboard copy/paste (pasted images land as
-  temp-file paths), `/attach` for queueing files with the next prompt, and
-  dark/light themes. The kitty keyboard protocol is requested on startup, so modified keys
-  such as shift+return arrive distinctly where the terminal supports it.
+- **Web UI** — the browser client (`tau` / `webtau`): a streaming transcript with
+  collapsible tool cards and thinking blocks, image attachments (button, paste, or drop),
+  session switching, slash-command and filesystem-path completion in the input, and
+  syntax-highlighted code. Dark and light themes follow the system preference.
 - **Markdown** — headings, nested and ordered lists, tables, blockquotes, fenced code with
-  syntax highlighting, and links as terminal hyperlinks.
+  syntax highlighting, and links.
 
 ## Limitations
 
@@ -89,6 +104,10 @@ State lives in `~/.tau/agent/`: `models.json` (provider registry), `settings.jso
   only way to reach non-direct tools.
 - **Not implemented** — RPC mode / TypeScript SDK, prompt templates, login
   dialogs, version check / self-update, session sharing.
+- **Web interface** — a prototype. No image paste or file attachments, no slash-command
+  completion, and no session tree: the browser shows one linear transcript for the session
+  it opened, extension tools render raw arguments and results instead of their previews,
+  and there is no authentication or multi-user state.
 
 ## Tests
 
@@ -99,9 +118,11 @@ Standard library only, no test dependencies:
 ```
 
 The suite covers the hashline-edit-pro extension (anchor assignment, edit application,
-every tool end to end against temporary files, the renderers, batching, the write hook
-and model gating), the session tree, the session store, the TUI editor and key decoder,
-tool output limits, MCP framing and config, and the extension runtime. Extension tests
+every tool end to end against temporary files, batching, the write hook
+and model gating), the session tree, the session store,
+tool output limits, MCP framing and config, the web front end (event fan-out, the state
+snapshot, and the HTTP surface driven against a scripted model), and the extension runtime.
+Extension tests
 point `TAU_HASHLINE_DIR` at a temporary directory and the session tests point
 `TAU_CODING_AGENT_DIR` at one too, so neither touches your real state.
 
@@ -124,13 +145,13 @@ src/tau/
   agent_core/    the agent loop and tool dispatch
   coding_agent/  sessions, tools, model runtime, settings, system prompt, CLI
   extensions/    the Python extension runtime (see docs/extensions.md)
-  tui/           terminal UI: render loop, editor, key parsing, themes, color math
   mcp/           MCP client: JSON-RPC, stdio and streamable-HTTP transports, config
+  web/           webtau: HTTP server, SSE event hub, and the single-page browser client
 docs/            documentation (extensions.md: writing Python extensions)
 extensions/      hashline-edit-pro, ported from the TypeScript original
 tests/           unittest suite (see above)
-tools/           development helpers: PTY capture, the port-vs-node screen diff, and
-                 launcher/ (the system-tau launcher and its install script)
+tools/           development helpers: LLM probe/relay, tool audit, MCP smoke server,
+                 and launcher/ (the system-tau launcher and its install script)
 reference/       the superseded TypeScript original, kept for lookup only (gitignored;
                  never a spec for this build)
 ```

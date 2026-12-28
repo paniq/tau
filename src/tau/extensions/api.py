@@ -2,7 +2,7 @@
 
 This is the Python analogue of node's ``ExtensionAPI``. It is deliberately a thin
 facade over the :class:`~tau.extensions.host.ExtensionHost`: extensions call methods
-here, the host bridges them to the agent session, tool registry, TUI, and settings.
+here, the host bridges them to the agent session, tool registry, and settings.
 
 Only the surface the ported extensions actually use is implemented today (events, tool
 and command registration, active-tool control). The method set is easy to grow.

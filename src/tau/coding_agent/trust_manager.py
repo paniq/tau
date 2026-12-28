@@ -1,4 +1,4 @@
-"""Port of core/trust-manager.ts (the subset the TUI needs): project trust
+"""Port of core/trust-manager.ts (the subset tau needs): project trust
 decisions gate project-local skills/extensions, and /trust edits the store."""
 
 from __future__ import annotations

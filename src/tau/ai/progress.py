@@ -1,7 +1,7 @@
-"""Live progress of a provider request, read by the TUI working indicator.
+"""Live progress of a provider request, read by the web front end.
 
 One StreamProgress per agent session. The API adapter and the HTTP layer update
-it from the request thread; the TUI reads snapshot() from the render thread.
+it from the request thread; the front end reads snapshot() from the render thread.
 """
 
 from __future__ import annotations

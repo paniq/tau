@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>webtau</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header id="topbar">
+  <div class="brand">
+    <span class="logo" title="tau">τ</span>
+    <span class="cwd" id="cwd" title="working directory"></span>
+    <span class="conn" id="conn">connecting…</span>
+  </div>
+  <div class="controls">
+    <label>model
+      <select id="model-select"></select>
+    </label>
+    <label>thinking
+      <select id="thinking-select"></select>
+    </label>
+    <div class="toolmenu" id="sessionmenu">
+      <button id="sessions-btn" class="tools-btn" title="Sessions in this directory">sessions</button>
+      <div class="panel hidden" id="sessions-panel">
+        <div class="sessions" id="sessions"></div>
+      </div>
+    </div>
+    <div class="toolmenu" id="toolmenu">
+      <button id="tools-btn" class="tools-btn" title="Tools offered to the model">tools <span id="tools-count"></span></button>
+      <div class="panel hidden" id="tools-panel">
+        <input id="tools-filter" type="search" placeholder="filter tools" autocomplete="off">
+        <div class="tools" id="tools"></div>
+      </div>
+    </div>
+    <div class="meter" id="meter" title="context tokens"><span id="meter-fill"></span><em id="meter-text"></em></div>
+    <button id="compact-btn" title="Summarize the session so far">compact</button>
+    <button id="reload-btn" title="Reload transcript from the session">reload</button>
+  </div>
+</header>
+
+<main id="transcript" aria-live="polite"></main>
+
+<footer id="composer">
+  <div id="queued" class="queued hidden"></div>
+  <div id="attachments" class="attachments hidden"></div>
+  <div id="complete" class="complete hidden"></div>
+  <div class="row">
+    <input id="file-input" type="file" accept="image/*" multiple hidden>
+    <button id="attach-btn" class="attach-btn" title="Attach images (or paste / drop)">📎</button>
+    <textarea id="input" rows="1" placeholder="Ask tau…  (Enter sends, Shift+Enter newline)"></textarea>
+    <button id="stop-btn" class="stop" title="Stop the current run (Esc)" disabled>stop</button>
+    <button id="send-btn">send</button>
+  </div>
+  <div class="stats hidden" id="stats"></div>
+  <div class="hint" id="hint"></div>
+</footer>
+
+<script src="/static/highlight.min.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

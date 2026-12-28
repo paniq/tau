@@ -11,7 +11,7 @@ VALID_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "ma
 RESUME_FLAGS = {
     "--tools", "-t", "--exclude-tools", "-xt", "--no-tools", "-nt", "--no-builtin-tools", "-nbt",
     "--extension", "-e", "--no-extensions", "-ne", "--no-mcp", "--skill", "--no-skills", "-ns",
-    "--prompt-template", "--no-prompt-templates", "-np", "--theme", "--no-themes", "--no-context-files",
+    "--prompt-template", "--no-prompt-templates", "-np", "--no-context-files",
     "-nc", "--system-prompt", "--append-system-prompt", "--approve", "-a", "--no-approve", "-na", "--models",
 }
 
@@ -53,14 +53,10 @@ class Args:
     skills: Optional[list] = None
     prompt_templates: Optional[list] = None
     no_prompt_templates: bool = False
-    themes: Optional[list] = None
-    use_theme: Optional[str] = None
-    no_themes: bool = False
     no_context_files: bool = False
     no_role_prompt: bool = False
     list_models: Optional[object] = None
     offline: bool = False
-    tui_mode: Optional[str] = None
     verbose: bool = False
     project_trust_override: Optional[bool] = None
     messages: list = field(default_factory=list)
@@ -191,23 +187,10 @@ def parse_args(args: list) -> Args:
             i += 1
             result.prompt_templates = result.prompt_templates or []
             result.prompt_templates.append(args[i])
-        elif arg == "--theme" and i + 1 < len(args):
-            i += 1
-            result.themes = result.themes or []
-            result.themes.append(args[i])
-        elif arg == "--use-theme":
-            theme_name = args[i + 1] if i + 1 < len(args) else None
-            if theme_name is None or theme_name.startswith("-"):
-                result.diagnostics.append({"type": "error", "message": "--use-theme requires a theme name"})
-            else:
-                result.use_theme = theme_name
-                i += 1
         elif arg in ("--no-skills", "-ns"):
             result.no_skills = True
         elif arg in ("--no-prompt-templates", "-np"):
             result.no_prompt_templates = True
-        elif arg == "--no-themes":
-            result.no_themes = True
         elif arg in ("--no-context-files", "-nc"):
             result.no_context_files = True
         elif arg in ("--no-role-prompt", "-nrp"):
@@ -218,18 +201,6 @@ def parse_args(args: list) -> Args:
                 result.list_models = args[i]
             else:
                 result.list_models = True
-        elif arg == "--tui-mode":
-            mode = args[i + 1] if i + 1 < len(args) else None
-            if mode in ("regular", "fullscreen"):
-                result.tui_mode = mode
-                i += 1
-            elif mode is None or mode.startswith("-"):
-                result.diagnostics.append({"type": "error", "message": "--tui-mode requires regular or fullscreen"})
-            else:
-                i += 1
-                result.diagnostics.append(
-                    {"type": "error", "message": f'Invalid TUI mode "{mode}". Valid values: regular, fullscreen'}
-                )
         elif arg == "--verbose":
             result.verbose = True
         elif arg in ("--approve", "-a"):
@@ -277,6 +248,8 @@ def print_help() -> None:
 
 {_bold("Usage:")}
   {app_name} [options] [--] [@files...] [messages...]
+  With no headless flag tau opens the web front end in your browser.
+  --print, --mode json, or a piped stdin/stdout run headless instead.
 
 {_bold("Options:")}
   --provider <name>              Provider to search for --model (requires --model)
@@ -307,15 +280,11 @@ def print_help() -> None:
   --no-skills, -ns               Disable skills discovery and loading
   --prompt-template <path>       Load a prompt template file or directory (can be used multiple times)
   --no-prompt-templates, -np     Disable prompt template discovery and loading
-  --theme <path>                 Load a theme file or directory (can be used multiple times)
-  --use-theme <name[/name]>      Set the initial interactive theme for this run
-  --no-themes                    Disable theme discovery and loading
   --no-context-files, -nc        Disable AGENTS.md, CLAUDE.md, and APPEND_SYSTEM.md loading
   --no-role-prompt, -nrp         Omit the default preamble, generic rules, and docs sections
   --export <file> [output]       Export session file to HTML and exit
   --list-models [search]         List available models (with optional fuzzy search)
   --verbose                      Force verbose startup (overrides quietStartup setting)
-  --tui-mode <mode>              TUI mode: fullscreen (default) or regular
   --approve, -a                  Trust project-local files for this run
   --no-approve, -na              Ignore project-local files for this run
   --offline                      Disable startup network operations (same as TAU_OFFLINE=1)

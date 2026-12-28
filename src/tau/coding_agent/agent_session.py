@@ -106,7 +106,7 @@ class AgentSession:
         self._custom_system_prompt = custom_system_prompt
         agent.subscribe(self._handle_agent_event)
         self._install_next_turn_refresh()
-        # Live request progress, read by the TUI working indicator.
+        # Live request progress, read by the web front end.
         self.progress = StreamProgress()
         self.agent.stream_options["onProgress"] = self.progress
 

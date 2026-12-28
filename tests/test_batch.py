@@ -2,7 +2,6 @@
 
 import unittest
 
-from tau.tui.theme import load_theme
 
 from .helpers import ExtensionTestCase
 
@@ -84,28 +83,6 @@ class BatchTest(ExtensionTestCase):
         result = self.replace("c1", message["content"][0]["arguments"], ctx=self.ctx())
         self.assertNotIn("batch", result.details)
 
-    def test_batched_diff_renders_with_its_header(self):
-        theme = load_theme("dark")
-        result = _FakeResult(
-            "[batch 1: 2 edit(s) applied as one]\nbatch 1:\n  abcde│one\n-fffff│two\n+ggggg│TWO",
-            {
-                "diff": "batch 1:\n  abcde│one\n-fffff│two\n+ggggg│TWO",
-                "diffLineNumbers": [None, 1, 2, 2],
-                "batch": {"size": 2, "last": True},
-            },
-        )
-        lines = self.ext.renderers.render_edit_result(result, theme, {})
-        plain = [strip(line) for line in lines]
-        self.assertEqual(plain[0], "batch 1:")
-        self.assertEqual(plain[1], "1 │   abcde│one")
-        self.assertEqual(plain[2], "2 │ -fffff│two")
-        self.assertEqual(plain[3], "2 │ +ggggg│TWO")
-
-    def test_queued_member_renders_the_queue_line(self):
-        theme = load_theme("dark")
-        result = _FakeResult("queued", {"batch": {"id": 2, "size": 3, "last": False}})
-        lines = self.ext.renderers.render_edit_result(result, theme, {})
-        self.assertEqual([strip(line) for line in lines], ["In batch 2 (queued)"])
     # -- several edits in one message ------------------------------------------
 
     def _run(self, calls):
@@ -214,17 +191,6 @@ class BatchTest(ExtensionTestCase):
         self.text_of(self.undo("t9", {"path": "a.txt"}, ctx=self.ctx()))
         self.assertEqual(self.read_file("a.txt"), before)
 
-class _FakeResult:
-    def __init__(self, text, details):
-        self.content = [type("Block", (), {"type": "text", "text": text})()]
-        self.details = details
-        self.is_error = False
-
-
-def strip(line):
-    from tau.tui.tree import _ESCAPE_RE
-
-    return _ESCAPE_RE.sub("", line)
 
 
 if __name__ == "__main__":

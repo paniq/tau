@@ -6,14 +6,14 @@ active feature plans, which are retired when their feature lands.
 
 ## 1. What this is
 
-A coding agent that lives in the terminal: streaming agent loop with reasoning blocks,
+A coding agent that runs in the browser: streaming agent loop with reasoning blocks,
 parallel tool execution, steering/follow-up queues, sessions (JSONL tree format), skills,
-MCP, Python extensions, and a fullscreen TUI.
+MCP, and Python extensions.
 
 - **Language:** Python, **standard library only** — never `pip install` a runtime dep.
   `ruff` is a dev-only extra.
 - **Repo:** `~/tau`, branch `main`, remote `origin` = `git@github.com:paniq/tau.git`.
-- **Package:** `src/tau/` with `ai/`, `agent_core/`, `coding_agent/`, `tui/`, `mcp/`,
+- **Package:** `src/tau/` with `ai/`, `agent_core/`, `coding_agent/`, `mcp/`,
   `extensions/`. Editable-installed into `.venv/`.
 - **Installed as the system `tau`:** the launcher is tracked in the repo at
   `tools/launcher/tau` and installed with `tools/launcher/install.sh` (copies it to
@@ -31,13 +31,11 @@ src/tau/
   agent_core/    the agent loop and tool dispatch
   coding_agent/  sessions, tools, model runtime, settings, system prompt, skills,
                  tool_search, mcp_integration, CLI entry/args
-  tui/           render loop, editor, key parser, themes, markdown, tree, latex,
-                 kitty graphics layer
   mcp/           MCP client: JSON-RPC, stdio + streamable-HTTP transports, config
+  web/           webtau: HTTP server (stdlib), SSE event hub, single-page browser client
 extensions/
   hashline-edit-pro/   anchored edit tools ported from the TS original
 tools/
-  pty_capture.py, screen_emul.py, tui_compare.py   PTY verification harness
   mcp_smoke_server.py                              smoke-test MCP server
 tests/         stdlib unittest suite
 reference/     the original TypeScript (785 files), gitignored, kept for lookup
@@ -45,9 +43,8 @@ reference/     the original TypeScript (785 files), gitignored, kept for lookup
 
 ## 2. Current direction
 
-The port is **detached from the original**. The TUI-fidelity task is closed: startup,
-footer, conversation rendering, overlays, tree, markdown, LaTeX, images, kitty keyboard
-and graphics all match the node build closely enough (verified by PTY capture diffs).
+The port is **detached from the original**. The terminal interface is gone: webtau (the
+browser client, which `tau` launches by default) is the only front end.
 
 From here the port grows its **own features**; fidelity to tau-node is no longer a goal,
 only a baseline not to regress. `reference/` stays on disk (gitignored) for as long as it
@@ -62,22 +59,9 @@ New features are planned in `PLAN.md`, one plan per feature.
   friends are deliberately ignored — see the comments there).
 - Non-interactive sanity: `tau --model local-llama-cpp/llama-cpp-ti -p "say OK"` and
   `--mode json`. These modes are faithful to the original; don't break them.
-- TUI: `tools/pty_capture.py` drives a real PTY and reconstructs the screen;
-  `tools/tui_compare.py` replays a session against a node build passed via `--node`
-  (no node build is installed; the tool errors out without one).
 - Test server: `local-llama-cpp` at `http://localhost:8080/v1` (model id `llama-cpp-ti`).
   The settings default `remote-llama-cpp` at `:8081` is down, so tests must pass
   `--model local-llama-cpp/llama-cpp-ti`.
-- Real-terminal client behavior (mouse selection, SGR mouse sequences, clipboard): serve
-  the TUI through `ttyd` and drive it with playwright. ttyd's web front end is xterm.js,
-  which speaks the same escape protocols a native terminal does, so the input path is real
-  end to end:
-  `ttyd -p 7682 -i 127.0.0.1 -W bash -lc 'cd <proj> && exec tau'`, then chromium opens
-  `http://127.0.0.1:7682/` and `page.mouse` / `page.keyboard` / `page.screenshot()` drive
-  and capture it. ttyd and playwright are already installed; no system changes needed.
-  **Not for kitty graphics:** this ttyd build's bundled xterm.js has no image addon, so
-  kitty image escapes render as nothing (a raw transmit+placement shows no image in a
-  screenshot). Verify image placement against a real kitty terminal instead.
 - Do not reach for XTEST, xdotool, Xvfb or ImageMagick `import`: synthetic X input never
   reaches mutter on this machine, and the XWayland root cannot be screenshotted either.
 
@@ -94,10 +78,6 @@ New features are planned in `PLAN.md`, one plan per feature.
 - **Anchor values** in hashline-edit-pro differ from the node build (mint cursor vs
   xxh32 of the line). Uniqueness and stability hold; the user does not care.
 - **Version** is 0.1 (startup shows `v0.1`), not the node build's 1.9.0.
-- Intentional TUI divergences: ctrl+c copies the editor selection (clear is ctrl+a +
-  backspace), ctrl+d exits when idle and empty, slash-menu Enter completes and runs in one
-  keystroke (Tab completes only), mouse selection uses a lighter blue than theme
-  selectedBg, borders draw at full width where the reference uses 119/120.
 - **Docs source of truth:** the system prompt's docs section points only at docs bundled
   with this repo (README.md, `docs/`, resolved from the install location via
   `TAU_PACKAGE_DIR` or walking up to the package root). It never points at the node
@@ -111,23 +91,44 @@ New features are planned in `PLAN.md`, one plan per feature.
   by hand.
 - **Dict-vs-dataclass messages:** session-replayed messages are dicts (camelCase), freshly
   streamed ones are dataclasses (snake_case). Anything touching message content must handle
-  both — `_get_field` in `tui/app.py` and the `_block_type`/`_block_get` helpers in
-  `ai/api/openai_completions.py` are the pattern.
-- **Render loop:** full redraw each frame; write lines with `\x1b[K` + `\r\n` (no trailing
-  newline on the last), then `\x1b[J` to clear stale content below, then position the
-  cursor. Never `\x1b[J` first — that erases the frame. Truncation is ANSI-aware
-  (`_truncate_to_width`). The prompt runs in a worker thread; session events set a dirty
-  flag and the render loop redraws. Keep that architecture.
-- **Kitty graphics are floating overlays.** An image is not clipped to the text grid, so
-  the renderer must clip each placement to the transcript viewport itself: `_kitty_place`
-  crops with the kitty source-rectangle keys (y/h in pixels, r in display rows) and
-  `_viewport_image_placements` maps each image to the frame rows it shows. Frames are
-  wrapped in synchronized output (`?2026h`/`?2026l`) so the per-frame placement delete and
-  re-place never flash. Placement rides the cursor position (`C=1` keeps it there), so a
-  placement escape must be emitted while the cursor sits on the image's first visible row.
+  both — the `_block_type`/`_block_get` helpers in `ai/api/openai_completions.py` are the
+  pattern.
 - **Commit early and often.** `reference/` and `PLAN.md` are gitignored and absent from
   all history; nothing in them may appear in commits.
 - The venv is editable-installed: source edits take effect on the next `tau` invocation.
+
+## 2a. The web front end (`webtau`)
+
+The only front end: `tau` delegates to it by default, so the two share session, model, and
+flags. `src/tau/web/` holds `server.py` (stdlib
+`ThreadingHTTPServer`: JSON API plus SSE), `hub.py` (event fan-out with a replay ring and
+per-subscriber coalescing of streaming deltas), `state.py` (the snapshot a fresh tab
+renders), `serialize.py` (dataclasses → JSON), `cli_entry.py`, and `static/` (one HTML
+shell, one stylesheet, one script, plus a vendored highlight.js for code fences — no
+build step). With no session flag the server resumes the most recent session for the
+directory; the browser can attach images (button, paste, drop), switch or start sessions
+from a header menu, and gets slash-command and filesystem-path completion in the input.
+A stats line above the composer shows elapsed time and streamed-token rate during a run.
+
+Two rules worth keeping: nothing crosses the HTTP boundary unless it went through
+`jsonable`, and the client is event-driven — `message_end` appends, `message_update`
+replaces the provisional bubble, `tool_execution_*` update the card for that call id.
+`/api/state` is the rebuild path for a fresh tab or a reconnect past the ring.
+
+It binds loopback and has no auth. Do not add a `--host 0.0.0.0` convenience without a
+token: that would expose a shell in the working directory to the network.
+
+Three traps this prototype already fell into, so they are not repeated:
+
+- **Never infer the HTTP verb from the body.** `api("/api/abort")` with no body became a
+  GET and answered `no route`, so the stop button and Esc silently did nothing. The client
+  now has `apiGet`/`apiPost`; mutations always send POST with `{}` at worst.
+- **An empty session reports `thinkingLevel: "off"`.** Copying the console's model
+  resolution without its `!= "off"` guard pinned every new webtau session to "off" and
+  never reached `defaultThinkingLevel` in settings.json.
+- **The loop emits a system patch message every turn** (tool loadout changes). It is
+  filtered out of `/api/state` but arrives over the event stream too, so the client has to
+  drop `role === "system"` as well or a stray SYSTEM row appears above each prompt.
 
 ## 6. Known gaps (current state, not a backlog)
 

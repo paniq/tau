@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Log the requests a client sends, then forward them to the real server.
 
-Sits between tau and llama.cpp so the TUI's request can be compared with the print
-mode's. Responses stream straight through.
+Sits between tau and llama.cpp to log and inspect requests. Responses stream straight
+through.
 
   python3 tools/llm_relay.py --port 8081 --to http://localhost:8080 --out /tmp/relay.json
 """

@@ -12,8 +12,6 @@ from typing import Any, Optional
 from .config import get_settings_path
 
 DEFAULTS = {
-    "theme": "dark",
-    "tuiMode": "fullscreen",
     "compaction": {"enabled": True},
     "showThinkingBlock": True,
     "images": {"autoResize": True},
@@ -68,12 +66,6 @@ class SettingsManager:
 
     def get_default_model(self):
         return self._settings.get("defaultModel")
-
-    def get_theme(self) -> str:
-        return self._settings.get("theme") or "dark"
-
-    def get_tui_mode(self) -> str:
-        return self._settings.get("tuiMode") or "fullscreen"
 
     def compaction_enabled(self) -> bool:
         compaction = self._settings.get("compaction") or {}

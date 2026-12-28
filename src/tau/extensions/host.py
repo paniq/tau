@@ -3,7 +3,7 @@
 One host is created per :class:`~tau.coding_agent.agent_session.AgentSession`. It owns
 the event bus, the command registry, and the glue that lets an extension's ``register_tool``
 /``register_command``/``set_active_tools``/``notify``/overlay calls reach the session,
-the tool registry, and the TUI. It also fires the lifecycle events (``session_start``,
+the tool registry. It also fires the lifecycle events (``session_start``,
 ``before_agent_start``, ``model_select``, ``session_shutdown``) and forwards agent events
 (``message_end``, ``turn_end``, ...) plus tool results to subscribed handlers.
 """
@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import sys
 import threading
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List
 
 from ..agent_core.agent_loop import AgentTool
 from .bus import EventBus
@@ -52,9 +52,7 @@ class ExtensionHost:
         self.bus = EventBus()
         self.commands: Dict[str, dict] = {}
         self.flags: Dict[str, Any] = {}
-        self._tool_renderers: Dict[str, dict] = {}
         self._extensions: List[dict] = []
-        self.app = None  # the TUI, attached later via attach_app()
         self.shutdown_requested = False
         session.extension_host = self
 
@@ -67,29 +65,17 @@ class ExtensionHost:
     def make_context(self) -> ExtensionContext:
         return ExtensionContext(self, self.session)
 
-    # -- TUI attachment -----------------------------------------------------------
-
-    def attach_app(self, app) -> None:
-        self.app = app
-
     def notify(self, message: str, level: str = "info") -> None:
-        if self.app is not None:
-            self.app.set_status(message)
-            return
-        # Non-interactive: surface warnings/errors on stderr, drop info chatter.
+        # There is no UI: surface warnings/errors on stderr, drop info chatter.
         if level in ("warning", "error"):
             print(f"[extension] {message}", file=sys.stderr)
 
     def open_custom_overlay(self, factory, options: dict):
-        if self.app is not None and hasattr(self.app, "open_extension_overlay"):
-            return self.app.open_extension_overlay(factory, options)
+        # Overlays were a terminal-UI feature; there is no UI to open them in.
         return None
 
     def request_shutdown(self) -> None:
         self.shutdown_requested = True
-        if self.app is not None:
-            self.app.should_exit = True
-            self.app._mark_dirty()
 
     # -- tool registration ----------------------------------------------------------
 
@@ -121,14 +107,6 @@ class ExtensionHost:
             output_schema=_field(defn, "outputSchema", "output_schema"),
             execution_mode=_field(defn, "executionMode", "execution_mode"),
         )
-        self._tool_renderers[name] = {
-            "renderCall": _field(defn, "renderCall", "render_call"),
-            "renderResult": _field(defn, "renderResult", "render_result"),
-            "renderShell": _field(defn, "renderShell", "render_shell"),
-            # An optional (args, ctx, signal) -> {"diff"|"path"|"error"} function the TUI
-            # runs while the tool call's arguments stream in, to preview the edit.
-            "preview": _field(defn, "preview", "preview_fn"),
-        }
         snippet = _field(defn, "promptSnippet", "prompt_snippet")
         # pi-shaped system prompt: extensions contribute snippets, not guideline bullets.
         # The hashline rules block measured as the main suppressor of reasoning on the
@@ -138,9 +116,6 @@ class ExtensionHost:
         default_active = _field(defn, "defaultActive", "default_active", default=True)
         if default_active:
             self._activate_tool(name)
-
-    def get_tool_renderers(self, name: str) -> Optional[dict]:
-        return self._tool_renderers.get(name)
 
     def _activate_tool(self, name: str) -> None:
         active = self.session.get_active_tool_names()
